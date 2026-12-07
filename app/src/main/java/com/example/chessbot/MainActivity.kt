@@ -1,10 +1,10 @@
 package com.example.chessbot
 
 import android.Manifest
-import androidx.appcompat.app.AppCompatActivity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -76,25 +77,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            val b3 = Button(this).apply {
+                text = "3. Разрешить поверх других окон"
+                setOnClickListener {
+                    val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                    startActivity(intent)
+                }
+            }
+
             val info = TextView(this).apply {
                 textSize = 14f
                 text = """
                     Как пользоваться:
-                    1) Включи ChessBot в Спец. возможностях. Если пункт серый (Android 13+): Настройки → Приложения → ChessBot → ⋮ → «Разрешить доступ к настройкам с ограничениями».
-                    2) Разреши запись экрана и выбери «Весь экран».
-                    3) Открой шахматы против компьютера, начальная позиция, твои фигуры внизу.
-                    4) На панели бота выбери свой цвет («Я: белые/чёрные»).
-                    5) Перетащи панель за верхнюю строку так, чтобы она не закрывала доску.
-                    6) «Доска» — нажми левый верхний, затем правый нижний угол доски.
-                    7) «Шаблоны» — бот запомнит фигуры (только на начальной позиции!).
+                    1) Включи ChessBot в Спец. возможностях.
+                    2) Разреши запись экрана («Весь экран»).
+                    3) Разреши «Поверх других окон» (это нужно для панели управления).
+                    4) Открой шахматы против компьютера, начальная позиция.
+                    5) В панели бота выбери свой цвет.
+                    6) «Доска» — нажми левый верхний, затем правый нижний угол.
+                    7) «Шаблоны» — бот запомнит фигуры (только на старте!).
                     8) «Ход» — один ход, «Авто» — бот играет сам.
-                    Совет: отключи на сайте координаты на доске (буквы и цифры) и стрелки/подсказки.
                 """.trimIndent()
             }
 
             layout.addView(sfStatus)
             layout.addView(b1)
             layout.addView(b2)
+            layout.addView(b3)
             layout.addView(info)
 
             setContentView(ScrollView(this).apply { addView(layout) })
