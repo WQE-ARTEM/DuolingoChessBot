@@ -1,4 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ChessBot Overlay</string>
-    <string name="acc_desc">Автоматическое выполнение шахматных ходов для Duolingo Chess</string>
+    <string name="acc_desc">ChessBot делает ходы на шахматной доске за вас (для игры против компьютера).</string>
 </resources>
