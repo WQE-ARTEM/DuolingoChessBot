@@ -21,6 +21,30 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Проверяем, падало ли приложение в прошлый раз
+        val crashFile = File(getExternalFilesDir(null), "crash.txt")
+        if (crashFile.exists()) {
+            val tv = TextView(this).apply {
+                text = "ПРЕДЫДУЩИЙ КРАШ (скинь этот текст мне):\n\n" + crashFile.readText()
+                textSize = 12f
+                setPadding(20, 20, 20, 20)
+            }
+            val btnClear = Button(this).apply {
+                text = "Очистить лог и продолжить"
+                setOnClickListener {
+                    crashFile.delete()
+                    recreate()
+                }
+            }
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(btnClear)
+                addView(tv)
+            }
+            setContentView(ScrollView(this).apply { addView(layout) })
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -53,7 +77,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val b3 = Button(this).apply {
-            text = "3. Разрешить поверх других окон"
+            text = "3. Разрешить поверх других окон (ВАЖНО!)"
             setOnClickListener {
                 val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                 startActivity(intent)
@@ -63,15 +87,11 @@ class MainActivity : AppCompatActivity() {
         val info = TextView(this).apply {
             textSize = 14f
             text = """
-                Как пользоваться:
-                1) Нажми кнопку 3 и разреши «Поверх других окон» (Это ОБЯЗАТЕЛЬНО!).
+                Инструкция:
+                1) Нажми кнопку 3 и разреши «Поверх других окон».
                 2) Нажми кнопку 1 и включи ChessBot в Спец. возможностях.
                 3) Нажми кнопку 2 и разреши запись экрана.
-                4) Открой шахматы, начальная позиция.
-                5) В панели бота выбери свой цвет.
-                6) «Доска» — нажми два угла доски.
-                7) «Шаблоны» — бот запомнит фигуры.
-                8) «Ход» или «Авто» для игры.
+                4) Открой игру, нажми «Доска» (2 угла), затем «Шаблоны».
             """.trimIndent()
         }
 
