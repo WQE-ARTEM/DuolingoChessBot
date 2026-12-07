@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -28,9 +29,9 @@ class BotService : AccessibilityService() {
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private var panel: LinearLayout? = null
-    private lateinit var status: TextView
-    private lateinit var autoBtn: Button
-    private lateinit var colorBtn: Button
+    private var status: TextView? = null // Сделали nullable
+    private var autoBtn: Button? = null
+    private var colorBtn: Button? = null
     private var engine: Engine? = null
 
     @Volatile
@@ -46,12 +47,17 @@ class BotService : AccessibilityService() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val f = File(applicationInfo.nativeLibraryDir, "libstockfish.so")
         engine = if (f.exists()) Engine(f.absolutePath) else null
+        
         showPanel()
-        if (engine == null) setStatus("Stockfish не найден — пересобери APK")
+        
+        if (engine == null) {
+            setStatus("Stockfish не найден — пересобери APK")
+        } else if (!Settings.canDrawOverlays(this)) {
+            setStatus("НЕТ РАЗРЕШЕНИЯ НА ОКНА! Зайди в ChessBot и нажми кнопку 3.")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-
     override fun onInterrupt() {}
 
     override fun onDestroy() {
@@ -80,25 +86,29 @@ class BotService : AccessibilityService() {
             setBackgroundColor(0xDD202020.toInt())
             setPadding(10, 10, 10, 10)
         }
-        status = TextView(this).apply {
+        val statusTv = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 12f
             maxWidth = 700
             text = "☰ ChessBot: готов (тяни за эту строку)"
         }
+        status = statusTv
+
         val row1 = LinearLayout(this)
         val row2 = LinearLayout(this)
 
-        colorBtn = btn(colorLabel()) { toggleColor() }
-        row1.addView(colorBtn)
+        val cb = btn(colorLabel()) { toggleColor() }
+        colorBtn = cb
+        row1.addView(cb)
         row1.addView(btn("Доска") { startCalibration() })
         row1.addView(btn("Шаблоны") { runOnce { learnTemplates() } })
 
-        autoBtn = btn("Авто: выкл") { toggleAuto() }
+        val ab = btn("Авто: выкл") { toggleAuto() }
+        autoBtn = ab
         row2.addView(btn("Ход") { runOnce { doMove(recognize()) } })
-        row2.addView(autoBtn)
+        row2.addView(ab)
 
-        root.addView(status)
+        root.addView(statusTv)
         root.addView(row1)
         root.addView(row2)
 
@@ -118,7 +128,7 @@ class BotService : AccessibilityService() {
         var sy = 0f
         var ox = 0
         var oy = 0
-        status.setOnTouchListener { _, e ->
+        statusTv.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
                     sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y
@@ -132,12 +142,16 @@ class BotService : AccessibilityService() {
             true
         }
 
-        wm.addView(root, lp)
-        panel = root
+        try {
+            wm.addView(root, lp)
+            panel = root
+        } catch (e: Exception) {
+            // Если нет разрешения, панель просто не покажется, но приложение не упадет
+        }
     }
 
     private fun setStatus(s: String) {
-        main.post { status.text = s }
+        main.post { status?.text = s }
     }
 
     private fun runOnce(block: () -> Unit) {
@@ -160,14 +174,14 @@ class BotService : AccessibilityService() {
     private fun toggleColor() {
         prefs.edit().putBoolean("white", !myWhite).apply()
         Vision.templates.clear()
-        colorBtn.text = colorLabel()
+        colorBtn?.text = colorLabel()
         setStatus("Цвет изменён — снова нажми «Шаблоны» на начальной позиции")
     }
 
     private fun toggleAuto() {
         if (auto) {
             auto = false
-            autoBtn.text = "Авто: выкл"
+            autoBtn?.text = "Авто: выкл"
             setStatus("Авто остановлено")
         } else {
             if (!Vision.ready) {
@@ -175,7 +189,7 @@ class BotService : AccessibilityService() {
                 return
             }
             auto = true
-            autoBtn.text = "Авто: вкл"
+            autoBtn?.text = "Авто: вкл"
             Thread { autoLoop() }.start()
         }
     }
@@ -204,7 +218,7 @@ class BotService : AccessibilityService() {
                 if (pts.size == 1) {
                     v.text = "Теперь ПРАВЫЙ НИЖНИЙ угол доски"
                 } else {
-                    wm.removeView(v)
+                    try { wm.removeView(v) } catch (ex: Exception) {}
                     val x1 = minOf(pts[0].first, pts[1].first)
                     val y1 = minOf(pts[0].second, pts[1].second)
                     val w = kotlin.math.abs(pts[1].first - pts[0].first)
@@ -225,7 +239,9 @@ class BotService : AccessibilityService() {
             }
             true
         }
-        wm.addView(v, lp)
+        try { wm.addView(v, lp) } catch (ex: Exception) {
+            setStatus("Ошибка: нет разрешения на окна.")
+        }
     }
 
     private fun grabBoard(): Pair<IntArray, Int> {
@@ -234,7 +250,7 @@ class BotService : AccessibilityService() {
         val bs = prefs.getInt("bs", 0)
         if (bs <= 0) throw Exception("Сначала нажми «Доска»")
         val px = cap.grab(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
-            ?: throw Exception("Кадр не получен — подвигай экран и попробуй ещё раз")
+            ?: throw Exception("Кадр не получен — подвигай экран и попробуй еще раз")
         return px to bs
     }
 
@@ -307,13 +323,8 @@ class BotService : AccessibilityService() {
         val latch = CountDownLatch(1)
         main.post {
             dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    latch.countDown()
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    latch.countDown()
-                }
+                override fun onCompleted(gestureDescription: GestureDescription?) { latch.countDown() }
+                override fun onCancelled(gestureDescription: GestureDescription?) { latch.countDown() }
             }, null)
         }
         latch.await(2, TimeUnit.SECONDS)
