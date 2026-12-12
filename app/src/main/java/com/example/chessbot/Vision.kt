@@ -260,6 +260,8 @@ object Vision {
             var bestD = Float.MAX_VALUE
             for (t in tpls) {
                 if (t.piece.isUpperCase() != isWhite) continue
+                // Пешка не бывает на крайних горизонталях — не подбираем такие шаблоны
+                if ((r == 0 || r == 7) && t.piece.lowercaseChar() == 'p') continue
                 val d = distShift(f, t.f)
                 if (d < bestD) {
                     bestD = d

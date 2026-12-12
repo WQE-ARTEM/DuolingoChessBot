@@ -131,11 +131,15 @@ object Calibrate {
             }
             med[p] = (medOf(rs) shl 16) or (medOf(gs) shl 8) or medOf(bl)
         }
-        if (diff(med[0], med[1]) < 24) return null
+        val cd = diff(med[0], med[1])
+        if (cd < 24) return null
+        // Допуск зависит от контраста доски: в тёмной теме клетки почти одного цвета,
+        // и со слишком большим допуском сдвиг на строку (фон под доской) тоже даёт 64.
+        val tol = min(40, max(6, cd / 3))
         var sc = 0
         for (i in 0 until 64) {
             val p = ((i / 8) + (i % 8)) % 2
-            if (diff(bg[i], med[p]) <= 40) sc++
+            if (diff(bg[i], med[p]) <= tol) sc++
         }
         return sc
     }
