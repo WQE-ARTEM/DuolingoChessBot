@@ -97,11 +97,12 @@ class BotService : AccessibilityService() {
         val cb = btn(colorLabel()) { toggleColor() }
         colorBtn = cb
         row1.addView(cb)
+        row1.addView(btn("Настройка") { runOnce { autoSetup() } })
         row1.addView(btn("Доска") { startCalibration() })
-        row1.addView(btn("Шаблоны") { runOnce { learnTemplates() } })
 
         val ab = btn("Авто: выкл") { toggleAuto() }
         autoBtn = ab
+        row2.addView(btn("Шаблоны") { runOnce { learnTemplates() } })
         row2.addView(btn("Ход") { runOnce { doMove(recognize()) } })
         row2.addView(ab)
 
@@ -181,13 +182,20 @@ class BotService : AccessibilityService() {
             autoBtn?.text = "Авто: выкл"
             setStatus("Авто остановлено")
         } else {
-            if (!Vision.ready) {
-                setStatus("Сначала «Доска» и «Шаблоны»")
-                return
-            }
             auto = true
             autoBtn?.text = "Авто: вкл"
-            Thread { autoLoop() }.start()
+            Thread {
+                try {
+                    // Не настроено — настраиваемся сами (нужна начальная позиция на экране)
+                    if (!Vision.ready) autoSetup()
+                } catch (e: Exception) {
+                    auto = false
+                    setStatus("Ошибка: ${e.message}")
+                    main.post { autoBtn?.text = "Авто: выкл" }
+                    return@Thread
+                }
+                autoLoop()
+            }.start()
         }
     }
 
@@ -260,12 +268,29 @@ class BotService : AccessibilityService() {
     private fun learnTemplates() {
         val (px, bs) = grabBoard()
         val err = Vision.learn(px, bs, myWhite)
-        if (err != null) {
-            setStatus(err)
-        } else {
-            resetCastle()
-            setStatus("Шаблоны готовы. Жми «Ход» или «Авто»")
-        }
+        if (err != null) throw Exception(err)
+        resetCastle()
+        setStatus("Шаблоны готовы. Жми «Ход» или «Авто»")
+    }
+
+    /** Сама находит доску, свой цвет и учит шаблоны. Нужна начальная позиция. */
+    private fun autoSetup() {
+        val cap = CaptureService.instance
+            ?: throw Exception("Нет захвата экрана — открой ChessBot и нажми «Разрешить запись экрана»")
+        val fr = cap.frame() ?: throw Exception("Кадр не получен — подвигай экран и попробуй ещё раз")
+        setStatus("Ищу доску…")
+        val r = Calibrate.find(fr.px, fr.w, fr.h)
+            ?: throw Exception("Не нашёл доску. Открой партию с начальной позицией (все фигуры на местах), чтобы панель не закрывала доску")
+        prefs.edit()
+            .putInt("bx", r.x)
+            .putInt("by", r.y)
+            .putInt("bs", r.size)
+            .putBoolean("white", r.whiteBottom)
+            .apply()
+        Vision.templates.clear()
+        main.post { colorBtn?.text = colorLabel() }
+        learnTemplates()
+        setStatus("Готово: доска ${r.size}px, ${colorLabel()}. Жми «Ход» или «Авто»")
     }
 
     private fun resetCastle() {

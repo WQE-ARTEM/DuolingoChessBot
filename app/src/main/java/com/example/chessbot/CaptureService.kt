@@ -125,6 +125,16 @@ class CaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    class Frame(val px: IntArray, val w: Int, val h: Int)
+
+    /** Весь последний кадр экрана целиком (для автопоиска доски). */
+    fun frame(): Frame? = synchronized(lock) {
+        val f = lastFrame ?: return null
+        val arr = IntArray(f.width * f.height)
+        f.getPixels(arr, 0, f.width, 0, 0, f.width, f.height)
+        Frame(arr, f.width, f.height)
+    }
+
     fun grab(x: Int, y: Int, w: Int, h: Int): IntArray? = synchronized(lock) {
         val f = lastFrame ?: return null
         if (x < 0 || y < 0 || x + w > f.width || y + h > f.height) return null
