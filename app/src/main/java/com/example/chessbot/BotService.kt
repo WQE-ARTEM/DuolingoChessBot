@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class BotService : AccessibilityService() {
 
     companion object {
-        const val THINK_MS = 1500
+        const val THINK_MS = 3000
         const val ID_NONE = 0     // доску не нашла
         const val ID_OK = 1       // шахматы определены (из базы или выучены)
         const val ID_UNKNOWN = 2  // доска есть, но таких шахмат в базе нет

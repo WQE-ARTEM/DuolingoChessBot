@@ -18,8 +18,9 @@ class Engine(private val path: String) {
         reader = p.inputStream.bufferedReader()
         send("uci")
         waitFor("uciok")
-        send("setoption name Threads value 2")
-        send("setoption name Hash value 64")
+        send("setoption name Threads value 4")   // 4 быстрых ядра Dimensity 8200
+        send("setoption name Hash value 256")
+        send("ucinewgame")
         send("isready")
         waitFor("readyok")
     }
@@ -42,9 +43,6 @@ class Engine(private val path: String) {
     fun best(fen: String, ms: Int): String? {
         try {
             ensure()
-            send("ucinewgame")
-            send("isready")
-            waitFor("readyok")
             send("position fen $fen")
             send("go movetime $ms")
             val line = waitFor("bestmove")
