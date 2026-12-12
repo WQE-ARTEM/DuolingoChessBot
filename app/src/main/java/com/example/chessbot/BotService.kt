@@ -7,7 +7,6 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
@@ -52,8 +51,6 @@ class BotService : AccessibilityService() {
         
         if (engine == null) {
             setStatus("Stockfish не найден — пересобери APK")
-        } else if (!Settings.canDrawOverlays(this)) {
-            setStatus("НЕТ РАЗРЕШЕНИЯ НА ОКНА! Зайди в ChessBot и нажми кнопку 3.")
         }
     }
 
@@ -63,7 +60,7 @@ class BotService : AccessibilityService() {
     override fun onDestroy() {
         auto = false
         engine?.stop()
-        panel?.let { wm.removeView(it) }
+        try { panel?.let { wm.removeView(it) } } catch (e: Exception) {}
         panel = null
         super.onDestroy()
     }
@@ -115,7 +112,7 @@ class BotService : AccessibilityService() {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -146,7 +143,7 @@ class BotService : AccessibilityService() {
             wm.addView(root, lp)
             panel = root
         } catch (e: Exception) {
-            // Если нет разрешения, панель просто не покажется, но приложение не упадет
+            android.util.Log.e("ChessBot", "Не удалось показать панель", e)
         }
     }
 
@@ -206,7 +203,7 @@ class BotService : AccessibilityService() {
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -240,7 +237,7 @@ class BotService : AccessibilityService() {
             true
         }
         try { wm.addView(v, lp) } catch (ex: Exception) {
-            setStatus("Ошибка: нет разрешения на окна.")
+            setStatus("Ошибка окна: ${ex.message}")
         }
     }
 

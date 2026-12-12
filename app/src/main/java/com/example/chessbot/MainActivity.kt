@@ -77,10 +77,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val b3 = Button(this).apply {
-            text = "3. Разрешить поверх других окон (ВАЖНО!)"
+            text = "Если «Спец. возможности» серые: ограниченные настройки"
             setOnClickListener {
-                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                startActivity(intent)
+                // Android 13+: у APK не из магазина доступ закрыт до «Разрешить ограниченные настройки»
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
             }
         }
 
@@ -88,10 +90,11 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             text = """
                 Инструкция:
-                1) Нажми кнопку 3 и разреши «Поверх других окон».
-                2) Нажми кнопку 1 и включи ChessBot в Спец. возможностях.
-                3) Нажми кнопку 2 и разреши запись экрана.
-                4) Открой игру, нажми «Доска» (2 угла), затем «Шаблоны».
+                1) Нажми кнопку 1 и включи ChessBot в Спец. возможностях.
+                   (Если пункт серый: нижняя кнопка → ⋮ вверху справа → «Разрешить ограниченные настройки».)
+                2) Нажми кнопку 2 и разреши запись экрана.
+                3) Открой Duolingo с партией на НАЧАЛЬНОЙ позиции.
+                4) На плавающей панели: «Доска» (тап по 2 углам), затем «Шаблоны», затем «Авто».
             """.trimIndent()
         }
 

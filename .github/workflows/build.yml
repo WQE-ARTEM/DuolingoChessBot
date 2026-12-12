@@ -25,9 +25,9 @@ jobs:
           mkdir -p app/src/main/jniLibs/arm64-v8a sf
 
           declare -a URLS=(
-            "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv8.tar"
             "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-android-armv8.tar"
             "https://github.com/official-stockfish/Stockfish/releases/download/sf_17/stockfish-android-armv8.tar"
+            "https://github.com/official-stockfish/Stockfish/releases/latest/download/stockfish-android-armv8.tar"
           )
 
           ok=0
@@ -46,8 +46,10 @@ jobs:
           BIN=$(find sf -type f \( -name 'stockfish*armv8*' -o -name 'stockfish*android*' \) | head -n 1)
           echo "Found: $BIN"
           test -n "$BIN"
-          file "$BIN" || true
+          file "$BIN"
+          file "$BIN" | grep -q "ELF 64-bit.*ARM aarch64" || { echo "Not an arm64 ELF binary"; exit 1; }
           cp "$BIN" app/src/main/jniLibs/arm64-v8a/libstockfish.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libstockfish.so
           ls -la app/src/main/jniLibs/arm64-v8a/
 
       - name: Build
