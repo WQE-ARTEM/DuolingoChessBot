@@ -39,6 +39,13 @@ class BotService : AccessibilityService() {
     private var colorBtn: Button? = null
     private var profBtn: Button? = null
     private var dialog: View? = null
+    private var body: LinearLayout? = null
+    private var miniBtn: Button? = null
+    private var panelLp: WindowManager.LayoutParams? = null
+    private var lastStatus = "Готов"
+
+    @Volatile
+    private var collapsed = false
     private var engine: Engine? = null
 
     @Volatile
@@ -92,97 +99,134 @@ class BotService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun dp(v: Int): Int = Ui.dp(this, v)
+
     private fun btn(t: String, on: () -> Unit): Button = Button(this).apply {
         text = t
-        textSize = 11f
+        textSize = 12f
         isAllCaps = false
         minHeight = 0
         minimumHeight = 0
-        setPadding(12, 6, 12, 6)
+        minWidth = 0
+        minimumWidth = 0
+        setTextColor(Color.WHITE)
+        background = Ui.round(this@BotService, 0xFF3A424D.toInt(), 10)
+        stateListAnimator = null
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
         setOnClickListener { on() }
     }
 
     private fun fullBtn(t: String, on: () -> Unit): Button = btn(t, on).apply {
         textSize = 13f
+        setPadding(dp(12), dp(10), dp(12), dp(10))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        )
+        ).apply { setMargins(0, dp(4), 0, dp(4)) }
     }
 
-    private fun colorLabel() = if (myWhite) "Я: белые" else "Я: чёрные"
+    /** Кнопка плавающей панели: ширина делится по весу. */
+    private fun pbtn(t: String, color: Int, weight: Float, on: () -> Unit): Button = btn(t, on).apply {
+        background = Ui.round(this@BotService, color, 12)
+        textSize = 13f
+        setPadding(dp(6), dp(9), dp(6), dp(9))
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            .apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+    }
+
+    private fun colorLabel() = if (myWhite) "♔ Белые" else "♚ Чёрные"
 
     private fun profLabel(): String {
         val n = profile?.name ?: if (Vision.ready) "не сохр." else "—"
-        val shortName = if (n.length > 14) n.substring(0, 13) + "…" else n
-        return "Шахматы: $shortName"
+        val shortName = if (n.length > 11) n.substring(0, 10) + "…" else n
+        return "♞ $shortName"
     }
 
     private fun showPanel() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xDD202020.toInt())
-            setPadding(10, 10, 10, 10)
+            background = Ui.round(this@BotService, 0xE6161B22.toInt(), 18)
+            setPadding(dp(8), dp(6), dp(8), dp(8))
         }
         val statusTv = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 12f
-            maxWidth = 700
-            text = "☰ ChessBot: готов (тяни за эту строку)"
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            text = "♞ Готов (тяни за эту строку)"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         status = statusTv
 
-        val row1 = LinearLayout(this)
-        val row2 = LinearLayout(this)
-        val row3 = LinearLayout(this)
+        val mini = btn("–") { setCollapsed(true) }.apply { textSize = 15f }
+        miniBtn = mini
 
-        val cb = btn(colorLabel()) { toggleColor() }
-        colorBtn = cb
-        row1.addView(cb)
-        row1.addView(btn("Настройка") { runOnce { autoSetup() } })
-        row1.addView(btn("Доска") { startCalibration() })
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(statusTv)
+        header.addView(mini)
 
-        val ab = btn("Авто: выкл") { toggleAuto() }
+        val bodyLl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body = bodyLl
+
+        val rowA = LinearLayout(this)
+        val ab = pbtn("▶ Авто", 0xFF2E9E5B.toInt(), 2f) { toggleAuto() }
         autoBtn = ab
-        row2.addView(btn("Шаблоны") { runOnce { learnTemplates() } })
-        row2.addView(btn("Ход") { runOnce { oneMove() } })
-        row2.addView(ab)
+        val cb = pbtn(colorLabel(), 0xFF3A424D.toInt(), 1.4f) { toggleColor() }
+        colorBtn = cb
+        rowA.addView(ab)
+        rowA.addView(cb)
 
-        val pb = btn(profLabel()) { showProfiles() }
+        val rowB = LinearLayout(this)
+        val pb = pbtn(profLabel(), 0xFF3A424D.toInt(), 1.6f) { showProfiles() }
         profBtn = pb
-        row3.addView(pb)
-        row3.addView(btn("Ошибка!") { showErrorDialog() })
+        rowB.addView(pb)
+        rowB.addView(pbtn("⚠ Ошибка", 0xFFC77A1E.toInt(), 1.3f) { showErrorDialog() })
+        rowB.addView(pbtn("⋯", 0xFF3A424D.toInt(), 0.5f) { showMoreDialog() })
 
-        root.addView(statusTv)
-        root.addView(row1)
-        root.addView(row2)
-        root.addView(row3)
+        bodyLl.addView(rowA)
+        bodyLl.addView(rowB)
+
+        root.addView(header)
+        root.addView(bodyLl)
 
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(290),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 0
-            y = 100
+            x = dp(6)
+            y = dp(60)
         }
+        panelLp = lp
 
         var sx = 0f
         var sy = 0f
         var ox = 0
         var oy = 0
+        var moved = false
         statusTv.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y
+                    sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    lp.x = ox + (e.rawX - sx).toInt()
-                    lp.y = oy + (e.rawY - sy).toInt()
-                    wm.updateViewLayout(root, lp)
+                    val dx = e.rawX - sx
+                    val dy = e.rawY - sy
+                    if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(8)) moved = true
+                    if (moved) {
+                        lp.x = ox + dx.toInt()
+                        lp.y = oy + dy.toInt()
+                        wm.updateViewLayout(root, lp)
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved && collapsed) setCollapsed(false)
                 }
             }
             true
@@ -196,8 +240,62 @@ class BotService : AccessibilityService() {
         }
     }
 
+    /** Свернуть панель в маленький значок ♞ (тап по нему — развернуть). */
+    private fun setCollapsed(c: Boolean) {
+        collapsed = c
+        main.post {
+            body?.visibility = if (c) View.GONE else View.VISIBLE
+            miniBtn?.visibility = if (c) View.GONE else View.VISIBLE
+            status?.let { tv ->
+                tv.text = if (c) "♞" else lastStatus
+                tv.textSize = if (c) 24f else 12f
+                val l = tv.layoutParams as LinearLayout.LayoutParams
+                l.width = if (c) LinearLayout.LayoutParams.WRAP_CONTENT else 0
+                l.weight = if (c) 0f else 1f
+                tv.layoutParams = l
+            }
+            panelLp?.let { p ->
+                p.width = if (c) WindowManager.LayoutParams.WRAP_CONTENT else dp(290)
+                try { panel?.let { wm.updateViewLayout(it, p) } } catch (e: Exception) {}
+            }
+        }
+    }
+
+    private fun updateAutoBtn() {
+        main.post {
+            autoBtn?.text = if (auto) "■ Стоп" else "▶ Авто"
+            autoBtn?.background = Ui.round(
+                this, if (auto) 0xFFD64545.toInt() else 0xFF2E9E5B.toInt(), 12
+            )
+        }
+    }
+
+    /** Кнопка «⋯»: редко нужное. */
+    private fun showMoreDialog() {
+        openDialog("Ещё", "Обычно хватает «Авто». Здесь — ручные действия.", false) { card ->
+            card.addView(fullBtn("Сделать один ход") {
+                closeDialog()
+                runOnce { oneMove() }
+            })
+            card.addView(fullBtn("Найти доску и шахматы заново") {
+                closeDialog()
+                runOnce { autoSetup() }
+            })
+            card.addView(fullBtn("Доска вручную (тап по 2 углам)") {
+                closeDialog()
+                startCalibration()
+            })
+            card.addView(fullBtn("Выучить шахматы с текущей доски") {
+                closeDialog()
+                runOnce { learnTemplates() }
+            })
+            card.addView(fullBtn("Закрыть") { closeDialog() })
+        }
+    }
+
     private fun setStatus(s: String) {
-        main.post { status?.text = s }
+        lastStatus = s
+        main.post { if (!collapsed) status?.text = s }
     }
 
     private fun runOnce(block: () -> Unit) {
@@ -232,20 +330,21 @@ class BotService : AccessibilityService() {
         closeDialog()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xF0202020.toInt())
-            setPadding(24, 24, 24, 24)
+            background = Ui.round(this@BotService, 0xF2161B22.toInt(), 18)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
         card.addView(TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(0, 0, 0, 12)
+            textSize = 17f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
             setText(heading)
         })
         if (message != null) {
             card.addView(TextView(this).apply {
-                setTextColor(0xFFCCCCCC.toInt())
+                setTextColor(0xFFB8C0CC.toInt())
                 textSize = 13f
-                setPadding(0, 0, 0, 12)
+                setPadding(0, 0, 0, dp(10))
                 setText(message)
             })
         }
@@ -520,11 +619,11 @@ class BotService : AccessibilityService() {
     private fun toggleAuto() {
         if (auto) {
             auto = false
-            autoBtn?.text = "Авто: выкл"
+            updateAutoBtn()
             setStatus("Авто остановлено")
         } else {
             auto = true
-            autoBtn?.text = "Авто: вкл"
+            updateAutoBtn()
             reidentify = true // при каждом включении сверяемся с базой шахмат
             Thread {
                 try {
@@ -532,7 +631,7 @@ class BotService : AccessibilityService() {
                 } catch (e: Exception) {
                     auto = false
                     setStatus("Ошибка: ${e.message}")
-                    main.post { autoBtn?.text = "Авто: выкл" }
+                    updateAutoBtn()
                 }
             }.start()
         }
@@ -569,14 +668,14 @@ class BotService : AccessibilityService() {
                     val h = kotlin.math.abs(pts[1].second - pts[0].second)
                     val size = ((w + h) / 2f).toInt()
                     if (size < 100) {
-                        setStatus("Доска слишком маленькая — повтори «Доска»")
+                        setStatus("Доска слишком маленькая — повтори «Доска вручную» в меню ⋯")
                     } else {
                         prefs.edit()
                             .putInt("bx", x1.toInt())
                             .putInt("by", y1.toInt())
                             .putInt("bs", size)
                             .apply()
-                        setStatus("Доска: $size px. Теперь «Шаблоны» на начальной позиции (если шахматы новые)")
+                        setStatus("Доска: $size px. Дальше: ⋯ → «Выучить шахматы» на начальной позиции (если шахматы новые)")
                     }
                 }
             }
@@ -591,14 +690,14 @@ class BotService : AccessibilityService() {
         val cap = CaptureService.instance
             ?: throw Exception("Нет захвата экрана — открой ChessBot и нажми «Разрешить запись экрана»")
         val bs = prefs.getInt("bs", 0)
-        if (bs <= 0) throw Exception("Сначала нажми «Доска»")
+        if (bs <= 0) throw Exception("Доска не найдена — нажми «Авто» или ⋯ → «Доска вручную»")
         val px = cap.grab(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
             ?: throw Exception("Кадр не получен — подвигай экран и попробуй еще раз")
         return px to bs
     }
 
     private fun recognize(): Array<CharArray> {
-        if (!Vision.ready) throw Exception("Шахматы не определены — нажми «Настройка» на начальной позиции")
+        if (!Vision.ready) throw Exception("Шахматы не определены — нажми «Авто» (нужна начальная позиция)")
         val (px, bs) = grabBoard()
         return Vision.recognize(px, bs, myWhite)
     }
@@ -753,14 +852,14 @@ class BotService : AccessibilityService() {
         return ok
     }
 
-    /** Кнопка «Настройка»: найти доску и шахматы по базе (если таких нет — научить). */
+    /** Меню ⋯ «Найти заново»: найти доску и шахматы по базе (если таких нет — научить). */
     private fun autoSetup() {
         reidentify = false
         val res = identify()
         if (res == ID_UNKNOWN) offerNewChess()
     }
 
-    /** Кнопка «Шаблоны»: выучить шахматы с текущей доски (после ручной калибровки) и сохранить в базу. */
+    /** Меню ⋯ «Выучить»: выучить шахматы с текущей доски (после ручной калибровки) и сохранить в базу. */
     private fun learnTemplates() {
         val (px, bs) = grabBoard()
         learnFromStart(px, bs, myWhite, null)
