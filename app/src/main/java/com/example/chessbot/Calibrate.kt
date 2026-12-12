@@ -8,7 +8,8 @@ import kotlin.math.roundToInt
 /** Автоматический поиск доски на скриншоте (начальная позиция). */
 object Calibrate {
 
-    class Result(val x: Int, val y: Int, val size: Int, val whiteBottom: Boolean)
+    /** whiteBottom == null: цвет не определён (позиция не начальная). */
+    class Result(val x: Int, val y: Int, val size: Int, val whiteBottom: Boolean?)
 
     private class Run(val first: Int, val s: Double, val n: Int)
 
@@ -106,7 +107,50 @@ object Calibrate {
         return sc to (botSum / botN > topSum / topN)
     }
 
-    fun find(px: IntArray, w: Int, h: Int): Result? {
+    private fun medOf(l: List<Int>): Int {
+        val s = l.sorted()
+        return s[s.size / 2]
+    }
+
+    /** Для ЛЮБОЙ позиции: сколько клеток (макс. 64) имеют фон «своей» чётности (светлая/тёмная). */
+    private fun checkerScore(px: IntArray, w: Int, h: Int, x0: Int, y0: Int, bs: Int): Int? {
+        if (x0 < 0 || y0 < 0 || x0 + bs > w || y0 + bs > h || bs < 100) return null
+        val arr = IntArray(bs * bs)
+        for (j in 0 until bs) System.arraycopy(px, (y0 + j) * w + x0, arr, j * bs, bs)
+        val bg = IntArray(64) { Vision.squareBg(arr, bs, it / 8, it % 8) }
+        val med = IntArray(2)
+        for (p in 0 until 2) {
+            val rs = ArrayList<Int>()
+            val gs = ArrayList<Int>()
+            val bl = ArrayList<Int>()
+            for (i in 0 until 64) {
+                if (((i / 8) + (i % 8)) % 2 != p) continue
+                rs.add((bg[i] shr 16) and 255)
+                gs.add((bg[i] shr 8) and 255)
+                bl.add(bg[i] and 255)
+            }
+            med[p] = (medOf(rs) shl 16) or (medOf(gs) shl 8) or medOf(bl)
+        }
+        if (diff(med[0], med[1]) < 24) return null
+        var sc = 0
+        for (i in 0 until 64) {
+            val p = ((i / 8) + (i % 8)) % 2
+            if (diff(bg[i], med[p]) <= 40) sc++
+        }
+        return sc
+    }
+
+    private fun rate(px: IntArray, w: Int, h: Int, x0: Int, y0: Int, bs: Int, anyPos: Boolean): Pair<Int, Boolean?>? {
+        if (anyPos) {
+            val c = checkerScore(px, w, h, x0, y0, bs) ?: return null
+            return Pair<Int, Boolean?>(c, null)
+        }
+        val s = score(px, w, h, x0, y0, bs) ?: return null
+        return Pair<Int, Boolean?>(s.first, s.second)
+    }
+
+    /** anyPos=false — ищем начальную позицию (и свой цвет); anyPos=true — любую позицию (по шахматной раскраске). */
+    fun find(px: IntArray, w: Int, h: Int, anyPos: Boolean = false): Result? {
         // 1. Горизонталь: строки пикселей с ровно 7 равноотстоящими границами клеток
         val votes = HashMap<String, Int>()
         val runs = HashMap<String, Run>()
@@ -142,7 +186,7 @@ object Calibrate {
                 if (v.n > 9) continue
                 for (b2 in max(0, 8 - v.n)..min(1, 9 - v.n)) {
                     val y0 = (v.first - b2 * s).roundToInt()
-                    val sc = score(px, w, h, x0, y0, bs) ?: continue
+                    val sc = rate(px, w, h, x0, y0, bs, anyPos) ?: continue
                     if (sc.first > bestScore) {
                         bestScore = sc.first
                         best = Result(x0, y0, bs, sc.second)

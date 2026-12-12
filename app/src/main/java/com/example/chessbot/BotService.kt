@@ -9,10 +9,13 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -23,14 +26,19 @@ class BotService : AccessibilityService() {
 
     companion object {
         const val THINK_MS = 1500
+        const val ID_NONE = 0     // доску не нашла
+        const val ID_OK = 1       // шахматы определены (из базы или выучены)
+        const val ID_UNKNOWN = 2  // доска есть, но таких шахмат в базе нет
     }
 
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private var panel: LinearLayout? = null
-    private var status: TextView? = null // Сделали nullable
+    private var status: TextView? = null
     private var autoBtn: Button? = null
     private var colorBtn: Button? = null
+    private var profBtn: Button? = null
+    private var dialog: View? = null
     private var engine: Engine? = null
 
     @Volatile
@@ -41,14 +49,32 @@ class BotService : AccessibilityService() {
     private val prefs by lazy { getSharedPreferences("chess", MODE_PRIVATE) }
     private val myWhite: Boolean get() = prefs.getBoolean("white", true)
 
+    // ---- база шахмат ----
+    private val store by lazy { ProfileStore(this) }
+
+    @Volatile
+    private var profile: ChessProfile? = null      // активные (узнанные) шахматы
+
+    @Volatile
+    private var learnPending = false               // ждём начальную позицию, чтобы научить новые шахматы
+
+    @Volatile
+    private var relearnId: String? = null          // если не null — переучиваем этот профиль
+
+    @Volatile
+    private var reidentify = false                 // просили заново найти доску и шахматы
+
+    @Volatile
+    private var forcedId: String? = null           // шахматы, которые пользователь выбрал из базы вручную
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val f = File(applicationInfo.nativeLibraryDir, "libstockfish.so")
         engine = if (f.exists()) Engine(f.absolutePath) else null
-        
+
         showPanel()
-        
+
         if (engine == null) {
             setStatus("Stockfish не найден — пересобери APK")
         }
@@ -60,6 +86,7 @@ class BotService : AccessibilityService() {
     override fun onDestroy() {
         auto = false
         engine?.stop()
+        closeDialog()
         try { panel?.let { wm.removeView(it) } } catch (e: Exception) {}
         panel = null
         super.onDestroy()
@@ -75,7 +102,21 @@ class BotService : AccessibilityService() {
         setOnClickListener { on() }
     }
 
+    private fun fullBtn(t: String, on: () -> Unit): Button = btn(t, on).apply {
+        textSize = 13f
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
     private fun colorLabel() = if (myWhite) "Я: белые" else "Я: чёрные"
+
+    private fun profLabel(): String {
+        val n = profile?.name ?: if (Vision.ready) "не сохр." else "—"
+        val shortName = if (n.length > 14) n.substring(0, 13) + "…" else n
+        return "Шахматы: $shortName"
+    }
 
     private fun showPanel() {
         val root = LinearLayout(this).apply {
@@ -93,6 +134,7 @@ class BotService : AccessibilityService() {
 
         val row1 = LinearLayout(this)
         val row2 = LinearLayout(this)
+        val row3 = LinearLayout(this)
 
         val cb = btn(colorLabel()) { toggleColor() }
         colorBtn = cb
@@ -103,12 +145,18 @@ class BotService : AccessibilityService() {
         val ab = btn("Авто: выкл") { toggleAuto() }
         autoBtn = ab
         row2.addView(btn("Шаблоны") { runOnce { learnTemplates() } })
-        row2.addView(btn("Ход") { runOnce { doMove(recognize()) } })
+        row2.addView(btn("Ход") { runOnce { oneMove() } })
         row2.addView(ab)
+
+        val pb = btn(profLabel()) { showProfiles() }
+        profBtn = pb
+        row3.addView(pb)
+        row3.addView(btn("Ошибка!") { showErrorDialog() })
 
         root.addView(statusTv)
         root.addView(row1)
         root.addView(row2)
+        root.addView(row3)
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -169,11 +217,304 @@ class BotService : AccessibilityService() {
         }.start()
     }
 
+    // ------------------------------------------------------------------
+    //                         Диалоги (поверх экрана)
+    // ------------------------------------------------------------------
+
+    private fun closeDialog() {
+        val d = dialog ?: return
+        dialog = null
+        try { wm.removeView(d) } catch (e: Exception) {}
+    }
+
+    /** Окно-диалог. Вызывать только из главного потока. build кладёт в карточку кнопки и поля. */
+    private fun openDialog(heading: String, message: String?, input: Boolean, build: (LinearLayout) -> Unit) {
+        closeDialog()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xF0202020.toInt())
+            setPadding(24, 24, 24, 24)
+        }
+        card.addView(TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(0, 0, 0, 12)
+            setText(heading)
+        })
+        if (message != null) {
+            card.addView(TextView(this).apply {
+                setTextColor(0xFFCCCCCC.toInt())
+                textSize = 13f
+                setPadding(0, 0, 0, 12)
+                setText(message)
+            })
+        }
+        build(card)
+
+        val sv = ScrollView(this)
+        sv.addView(card)
+        val dm = resources.displayMetrics
+        var flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        if (!input) flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        val lp = WindowManager.LayoutParams(
+            (dm.widthPixels * 0.92f).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (dm.heightPixels * 0.06f).toInt()
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+        }
+        try {
+            wm.addView(sv, lp)
+            dialog = sv
+        } catch (e: Exception) {
+            setStatus("Ошибка окна: ${e.message}")
+        }
+    }
+
+    /** «Во что играем?» — поле названия + быстрые варианты. Если клавиатура не открывается — жми варианты. */
+    private fun showNameDialog(heading: String, def: String, cancelLabel: String, onDone: (String?) -> Unit) {
+        openDialog(
+            heading,
+            "Во что играем? Подпиши эти шахматы — в следующий раз я узнаю их сама и сразу начну играть.",
+            true
+        ) { card ->
+            val et = EditText(this).apply {
+                setText(def)
+                setSelectAllOnFocus(true)
+                setTextColor(Color.WHITE)
+                setHintTextColor(0xFF999999.toInt())
+                hint = "Название"
+                textSize = 16f
+                setSingleLine(true)
+            }
+            card.addView(et)
+
+            val chips1 = LinearLayout(this)
+            val chips2 = LinearLayout(this)
+            chips1.addView(btn("Duolingo") { et.setText("Duolingo"); et.setSelection(et.text.length) })
+            chips1.addView(btn("Chess.com") { et.setText("Chess.com"); et.setSelection(et.text.length) })
+            chips2.addView(btn("Lichess") { et.setText("Lichess"); et.setSelection(et.text.length) })
+            chips2.addView(btn("Другие") { et.setText("Другие"); et.setSelection(et.text.length) })
+            card.addView(chips1)
+            card.addView(chips2)
+
+            val row = LinearLayout(this)
+            row.addView(btn("Сохранить") {
+                val nm = et.text.toString().trim().ifEmpty { def }
+                closeDialog()
+                onDone(nm)
+            })
+            row.addView(btn(cancelLabel) {
+                closeDialog()
+                onDone(null)
+            })
+            card.addView(row)
+        }
+    }
+
+    /** Блокирующий вопрос про название — вызывать из рабочего потока. null — «не сохранять». */
+    private fun askName(heading: String, def: String): String? {
+        val latch = CountDownLatch(1)
+        val out = arrayOfNulls<String>(1)
+        main.post {
+            showNameDialog(heading, def, "Не сохранять") { nm ->
+                out[0] = nm
+                latch.countDown()
+            }
+        }
+        latch.await(10, TimeUnit.MINUTES)
+        return out[0]
+    }
+
+    /** Предложение научить новые шахматы (когда доска есть, а в базе таких нет). */
+    private fun offerNewChess() {
+        main.post {
+            openDialog(
+                "Не узнаю эти шахматы",
+                "Таких нет в моей базе. Научить новые? Нужна партия с НАЧАЛЬНОЙ позиции (все фигуры на местах). " +
+                    "Я запомню, как выглядят фигуры, и спрошу название.",
+                false
+            ) { card ->
+                card.addView(fullBtn("Научить новые шахматы") {
+                    closeDialog()
+                    requestLearn(null)
+                })
+                card.addView(fullBtn("Это шахматы из базы — выбрать вручную") {
+                    closeDialog()
+                    showPickDialog()
+                })
+                card.addView(fullBtn("Не сейчас") { closeDialog() })
+            }
+        }
+    }
+
+    /** Кнопка «Ошибка!» — сказать боту, что именно не так. */
+    private fun showErrorDialog() {
+        val p = profile
+        openDialog(
+            "Что не так?",
+            "Сейчас: " + (p?.name ?: if (Vision.ready) "шахматы не сохранены" else "шахматы не определены"),
+            false
+        ) { card ->
+            card.addView(fullBtn("Это другие шахматы — научить новые") {
+                closeDialog()
+                requestLearn(null)
+            })
+            if (p != null) {
+                card.addView(fullBtn("«${p.name}»: неверно читает фигуры — переучить") {
+                    closeDialog()
+                    requestLearn(p.id)
+                })
+                card.addView(fullBtn("Удалить «${p.name}» из базы") {
+                    closeDialog()
+                    deleteProfile(p)
+                })
+            }
+            card.addView(fullBtn("Выбрать шахматы из базы вручную") {
+                closeDialog()
+                showPickDialog()
+            })
+            card.addView(fullBtn("Доска найдена не там — искать заново") {
+                closeDialog()
+                reidentify = true
+                if (!auto) runOnce { autoSetup() }
+            })
+            card.addView(fullBtn("Закрыть") { closeDialog() })
+        }
+    }
+
+    /** Кнопка «Шахматы: …» — список базы: переименовать, удалить, научить новые. */
+    private fun showProfiles() {
+        val list = store.all()
+        openDialog(
+            "Мои шахматы",
+            if (list.isEmpty()) "Пока пусто. Открой партию с начальной позиции и нажми «Научить новые»."
+            else "✎ — переименовать, ✕ — удалить (нажми два раза).",
+            false
+        ) { card ->
+            for (p in list) {
+                val row = LinearLayout(this)
+                val mark = if (profile?.id == p.id) "● " else ""
+                val nameTv = TextView(this).apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 14f
+                    setText(mark + p.name)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(nameTv)
+                row.addView(btn("✎") {
+                    closeDialog()
+                    showNameDialog("Переименовать", p.name, "Отмена") { nm ->
+                        if (nm != null) renameProfile(p, nm)
+                    }
+                })
+                val xb = btn("✕") {}
+                var armed = false
+                xb.setOnClickListener {
+                    if (!armed) {
+                        armed = true
+                        xb.text = "Точно?"
+                    } else {
+                        closeDialog()
+                        deleteProfile(p)
+                    }
+                }
+                row.addView(xb)
+                card.addView(row)
+            }
+            card.addView(fullBtn("➕ Научить новые шахматы") {
+                closeDialog()
+                requestLearn(null)
+            })
+            card.addView(fullBtn("Закрыть") { closeDialog() })
+        }
+    }
+
+    /** «Я сам скажу, какие это шахматы»: выбор из базы вручную (если сама не узнала). */
+    private fun showPickDialog() {
+        val list = store.all()
+        openDialog(
+            "Выбери шахматы из базы",
+            if (list.isEmpty()) "База пуста — сначала научи новые шахматы."
+            else "Нажми на те, во что играешь сейчас. Читать доску буду именно по ним.",
+            false
+        ) { card ->
+            for (p in list) {
+                val mark = if (profile?.id == p.id) "● " else ""
+                card.addView(fullBtn(mark + p.name) {
+                    closeDialog()
+                    forcedId = p.id
+                    reidentify = true
+                    if (!auto) runOnce { autoSetup() }
+                })
+            }
+            if (forcedId != null) {
+                card.addView(fullBtn("Снова определять автоматически") {
+                    closeDialog()
+                    forcedId = null
+                    reidentify = true
+                    if (!auto) runOnce { autoSetup() }
+                })
+            }
+            card.addView(fullBtn("➕ Научить новые шахматы") {
+                closeDialog()
+                requestLearn(null)
+            })
+            card.addView(fullBtn("Закрыть") { closeDialog() })
+        }
+    }
+
+    /** Если такое название уже есть (две версии Duolingo) — добавляем номер. */
+    private fun uniqueName(n: String): String {
+        val names = store.all().map { it.name }
+        if (n !in names) return n
+        var i = 2
+        while ("$n $i" in names) i++
+        return "$n $i"
+    }
+
+    private fun renameProfile(p: ChessProfile, nm: String) {
+        val np = p.withName(nm)
+        store.save(np)
+        if (profile?.id == p.id) profile = np
+        profBtn?.text = profLabel()
+        setStatus("Переименовано: «$nm»")
+    }
+
+    private fun deleteProfile(p: ChessProfile) {
+        store.delete(p.id)
+        if (forcedId == p.id) forcedId = null
+        if (profile?.id == p.id) {
+            profile = null
+            Vision.reset()
+            reidentify = true
+        }
+        profBtn?.text = profLabel()
+        setStatus("Удалено из базы: «${p.name}»")
+    }
+
+    /** Научить новые шахматы (relearn != null — переучить этот профиль). */
+    private fun requestLearn(relearn: String?) {
+        relearnId = relearn
+        if (auto) {
+            learnPending = true
+            setStatus("Открой НОВУЮ партию (все фигуры на местах) — научу…")
+        } else {
+            runOnce { learnNow(false) }
+        }
+    }
+
+    // ------------------------------------------------------------------
+
     private fun toggleColor() {
         prefs.edit().putBoolean("white", !myWhite).apply()
-        Vision.templates.clear()
         colorBtn?.text = colorLabel()
-        setStatus("Цвет изменён — снова нажми «Шаблоны» на начальной позиции")
+        setStatus("Цвет изменён: ${colorLabel()}")
     }
 
     private fun toggleAuto() {
@@ -184,17 +525,15 @@ class BotService : AccessibilityService() {
         } else {
             auto = true
             autoBtn?.text = "Авто: вкл"
+            reidentify = true // при каждом включении сверяемся с базой шахмат
             Thread {
                 try {
-                    // Не настроено — настраиваемся сами (нужна начальная позиция на экране)
-                    if (!Vision.ready) autoSetup()
+                    autoLoop()
                 } catch (e: Exception) {
                     auto = false
                     setStatus("Ошибка: ${e.message}")
                     main.post { autoBtn?.text = "Авто: выкл" }
-                    return@Thread
                 }
-                autoLoop()
             }.start()
         }
     }
@@ -237,8 +576,7 @@ class BotService : AccessibilityService() {
                             .putInt("by", y1.toInt())
                             .putInt("bs", size)
                             .apply()
-                        Vision.templates.clear()
-                        setStatus("Доска: $size px. Теперь «Шаблоны» на начальной позиции")
+                        setStatus("Доска: $size px. Теперь «Шаблоны» на начальной позиции (если шахматы новые)")
                     }
                 }
             }
@@ -260,38 +598,180 @@ class BotService : AccessibilityService() {
     }
 
     private fun recognize(): Array<CharArray> {
-        if (!Vision.ready) throw Exception("Сначала «Шаблоны» на начальной позиции")
+        if (!Vision.ready) throw Exception("Шахматы не определены — нажми «Настройка» на начальной позиции")
         val (px, bs) = grabBoard()
         return Vision.recognize(px, bs, myWhite)
     }
 
-    private fun learnTemplates() {
-        val (px, bs) = grabBoard()
-        val err = Vision.learn(px, bs, myWhite)
-        if (err != null) throw Exception(err)
-        resetCastle()
-        setStatus("Шаблоны готовы. Жми «Ход» или «Авто»")
-    }
+    // ------------------------------------------------------------------
+    //                 Поиск шахмат на экране и база
+    // ------------------------------------------------------------------
 
-    /** Сама находит доску, свой цвет и учит шаблоны. Нужна начальная позиция. */
-    private fun autoSetup() {
+    private fun frameOrThrow(): CaptureService.Frame {
         val cap = CaptureService.instance
             ?: throw Exception("Нет захвата экрана — открой ChessBot и нажми «Разрешить запись экрана»")
-        val fr = cap.frame() ?: throw Exception("Кадр не получен — подвигай экран и попробуй ещё раз")
-        setStatus("Ищу доску…")
-        val r = Calibrate.find(fr.px, fr.w, fr.h)
-            ?: throw Exception("Не нашёл доску. Открой партию с начальной позицией (все фигуры на местах), чтобы панель не закрывала доску")
-        prefs.edit()
-            .putInt("bx", r.x)
-            .putInt("by", r.y)
-            .putInt("bs", r.size)
-            .putBoolean("white", r.whiteBottom)
-            .apply()
-        Vision.templates.clear()
-        main.post { colorBtn?.text = colorLabel() }
-        learnTemplates()
-        setStatus("Готово: доска ${r.size}px, ${colorLabel()}. Жми «Ход» или «Авто»")
+        return cap.frame()
+            ?: throw Exception("Кадр не получен — подвигай экран и попробуй ещё раз")
     }
+
+    private fun crop(fr: CaptureService.Frame, x: Int, y: Int, s: Int): IntArray {
+        val arr = IntArray(s * s)
+        for (j in 0 until s) System.arraycopy(fr.px, (y + j) * fr.w + x, arr, j * s, s)
+        return arr
+    }
+
+    private fun saveGeometry(x: Int, y: Int, s: Int, white: Boolean?) {
+        val e = prefs.edit().putInt("bx", x).putInt("by", y).putInt("bs", s)
+        if (white != null) e.putBoolean("white", white)
+        e.apply()
+        main.post { colorBtn?.text = colorLabel() }
+    }
+
+    private fun setActive(p: ChessProfile?) {
+        profile = p
+        if (p != null) Vision.activate(p)
+        main.post { profBtn?.text = profLabel() }
+    }
+
+    /**
+     * Смотрит на экран и решает, какие это шахматы.
+     * ID_OK — нашла в базе (или только что выучила новые), доска запомнена.
+     * ID_UNKNOWN — доска есть, но таких шахмат в базе нет.
+     * ID_NONE — доски не видно.
+     */
+    private fun identify(): Int {
+        val fr = frameOrThrow()
+        setStatus("Ищу доску и шахматы…")
+        val list = store.all()
+        val forced = forcedId?.let { id -> list.firstOrNull { it.id == id } }
+
+        // 1) Начальная позиция: самый надёжный случай (заодно узнаём свой цвет)
+        val st = Calibrate.find(fr.px, fr.w, fr.h, false)
+        if (st != null) {
+            val white = st.whiteBottom ?: true
+            val img = crop(fr, st.x, st.y, st.size)
+            var best: ChessProfile? = null
+            var bestD = Float.MAX_VALUE
+            for (p in list) {
+                val d = Vision.startMatch(img, st.size, white, p) ?: continue
+                if (d < bestD) {
+                    bestD = d
+                    best = p
+                }
+            }
+            saveGeometry(st.x, st.y, st.size, white)
+            val hit = forced ?: best
+            if (hit != null) {
+                setActive(hit)
+                resetCastle()
+                setStatus("Шахматы: «${hit.name}» (" + (if (forced != null) "выбраны вручную" else "из базы") + "). ${colorLabel()}")
+                return ID_OK
+            }
+            // В базе таких нет — учим и спрашиваем название
+            return if (learnFromStart(img, st.size, white, null)) ID_OK else ID_NONE
+        }
+
+        // 2) Партия уже идёт: ищем доску по шахматной раскраске и сверяем с базой
+        val any = Calibrate.find(fr.px, fr.w, fr.h, true)
+        if (any != null) {
+            val white = prefs.getBoolean("white", true)
+            val img = crop(fr, any.x, any.y, any.size)
+            var best: ChessProfile? = null
+            var bestD = Float.MAX_VALUE
+            for (p in list) {
+                val d = Vision.anyMatch(img, any.size, white, p) ?: continue
+                if (d < bestD) {
+                    bestD = d
+                    best = p
+                }
+            }
+            val hit = forced ?: best
+            if (hit != null && (forced != null || bestD <= Vision.ANY_MAX)) {
+                saveGeometry(any.x, any.y, any.size, null)
+                setActive(hit)
+                setStatus("Шахматы: «${hit.name}» (" + (if (forced != null) "выбраны вручную" else "из базы") + "). ${colorLabel()}")
+                return ID_OK
+            }
+            setStatus("Не узнаю эти шахматы — их нет в базе. Начни новую партию, я научусь")
+            return ID_UNKNOWN
+        }
+
+        setStatus("Не вижу доску. Открой партию (панель не должна закрывать доску)")
+        return ID_NONE
+    }
+
+    /**
+     * Учит шахматы по снимку начальной позиции и сохраняет в базу.
+     * replace != null — переучиваем этот профиль (название не спрашиваем).
+     */
+    private fun learnFromStart(img: IntArray, s: Int, white: Boolean, replace: ChessProfile?): Boolean {
+        val err = Vision.learn(img, s, white)
+        if (err != null) {
+            setStatus(err)
+            return false
+        }
+        resetCastle()
+        val def = "Шахматы ${store.all().size + 1}"
+        val name: String = replace?.name
+            ?: askName("Нашёл новые шахматы", def)?.let { uniqueName(it) }
+            ?: run {
+                setActive(null)
+                setStatus("Играю без сохранения в базу")
+                return true
+            }
+        val id = replace?.id ?: ("p" + System.currentTimeMillis())
+        val p = Vision.makeProfile(id, name)
+        store.save(p)
+        setActive(p)
+        setStatus("Сохранено в базу: «$name». ${colorLabel()}")
+        return true
+    }
+
+    /**
+     * Находит начальную позицию на экране и учит по ней новые шахматы.
+     * wait=true (Авто включено): если позиции пока нет — просто ждём, вернёт false.
+     */
+    private fun learnNow(wait: Boolean): Boolean {
+        val fr = frameOrThrow()
+        val st = Calibrate.find(fr.px, fr.w, fr.h, false)
+        if (st == null) {
+            if (wait) {
+                setStatus("Жду начальную позицию новых шахмат (все фигуры на местах)…")
+            } else {
+                relearnId = null
+                setStatus("Не нашла начальную позицию. Открой партию с фигурами на местах (панель не должна закрывать доску)")
+            }
+            return false
+        }
+        val white = st.whiteBottom ?: true
+        val img = crop(fr, st.x, st.y, st.size)
+        val rid = relearnId
+        val old = if (rid == null) null else store.all().firstOrNull { it.id == rid }
+        saveGeometry(st.x, st.y, st.size, white)
+        val ok = learnFromStart(img, st.size, white, old)
+        if (ok) relearnId = null
+        return ok
+    }
+
+    /** Кнопка «Настройка»: найти доску и шахматы по базе (если таких нет — научить). */
+    private fun autoSetup() {
+        reidentify = false
+        val res = identify()
+        if (res == ID_UNKNOWN) offerNewChess()
+    }
+
+    /** Кнопка «Шаблоны»: выучить шахматы с текущей доски (после ручной калибровки) и сохранить в базу. */
+    private fun learnTemplates() {
+        val (px, bs) = grabBoard()
+        learnFromStart(px, bs, myWhite, null)
+    }
+
+    private fun oneMove() {
+        if (!Vision.ready && identify() != ID_OK) return
+        doMove(recognize())
+    }
+
+    // ------------------------------------------------------------------
 
     private fun resetCastle() {
         for (i in castle.indices) castle[i] = true
@@ -371,10 +851,111 @@ class BotService : AccessibilityService() {
         var expected = ""
         var movedFrom = ""
         var movedAt = 0L
+        var startSeen = false
+        var startMis = 0
+        var bad = 0
+        var lastTry = 0L
+        var ready = false      // шахматы определены, доска найдена
+        var offered = false
+        var everReady = false
+
+        fun resetState() {
+            prevKey = ""
+            stable = 0
+            handled = ""
+            expected = ""
+            movedFrom = ""
+            bad = 0
+        }
 
         while (auto) {
             try {
-                val b = recognize()
+                // Попросили научить новые шахматы (кнопка «Ошибка!» / предложение бота)
+                if (learnPending) {
+                    if (learnNow(true)) {
+                        learnPending = false
+                        ready = true
+                        everReady = true
+                        startSeen = true
+                        startMis = 0
+                        resetState()
+                    } else {
+                        Thread.sleep(1000)
+                    }
+                    continue
+                }
+
+                if (reidentify) {
+                    reidentify = false
+                    ready = false
+                }
+
+                // Смотрим, какие шахматы на экране: есть в базе — играем, нет — предлагаем новые
+                if (!ready || !Vision.ready) {
+                    ready = false
+                    val res = identify()
+                    if (res == ID_OK) {
+                        ready = true
+                        everReady = true
+                        offered = false
+                        startSeen = true
+                        startMis = 0
+                        resetState()
+                    } else {
+                        if (res == ID_UNKNOWN && !offered) {
+                            offered = true
+                            offerNewChess()
+                        }
+                        Thread.sleep(1200)
+                        continue
+                    }
+                }
+
+                val (px, bs) = grabBoard()
+
+                // Начальная позиция на экране = новая партия.
+                val white0 = Vision.startInfo(px, bs)
+                if (white0 != null) {
+                    if (!startSeen) {
+                        val cur = profile
+                        val same = cur != null && Vision.startMatch(px, bs, white0, cur) != null
+                        if (same) {
+                            startSeen = true
+                            startMis = 0
+                            prefs.edit().putBoolean("white", white0).apply()
+                            main.post { colorBtn?.text = colorLabel() }
+                            resetCastle()
+                            resetState()
+                            setStatus("Новая партия: «${cur?.name}», ${colorLabel()}")
+                        } else {
+                            // Эти фигуры бот не читает: через пару кадров ищем по базе / предлагаем новые
+                            startMis++
+                            if (startMis >= 3) {
+                                startMis = 0
+                                startSeen = true
+                                ready = false
+                            }
+                            Thread.sleep(300)
+                            continue
+                        }
+                    }
+                } else {
+                    startSeen = false
+                    startMis = 0
+                }
+
+                val b = Vision.recognize(px, bs, myWhite)
+
+                // Доска «не читается» несколько секунд подряд — возможно, она сместилась
+                // или это другие шахматы: определяем заново.
+                if (Chess.validate(b) != null) bad++ else bad = 0
+                if (bad >= 8 && System.currentTimeMillis() - lastTry > 5000) {
+                    lastTry = System.currentTimeMillis()
+                    bad = 0
+                    ready = false
+                    continue
+                }
+
                 val k = Chess.key(b)
                 if (k == prevKey) stable++ else {
                     prevKey = k
