@@ -109,7 +109,7 @@ class MainActivity : AppCompatActivity() {
         // ---- шаг 2
         val c2 = card()
         c2.addView(label("Шаг 2", 12f, 0xFF7C8796.toInt(), true))
-        c2.addView(label("Разреши запись экрана — так бот видит доску", 15f, Color.WHITE, false)
+        c2.addView(label("Запасной способ видеть доску: запись экрана (нужна на Android 10 и старее, или если бот иногда не видит экран)", 15f, Color.WHITE, false)
             .apply { setPadding(0, dp(2), 0, dp(10)) })
         c2.addView(bigBtn("Разрешить запись экрана", 0xFF3B82C4.toInt()) {
             val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -126,7 +126,8 @@ class MainActivity : AppCompatActivity() {
                 "• Шахмат нет — бот предложит научить новые (нужна начальная позиция) и спросит, во что ты играешь: впиши название или нажми «Duolingo» / «Chess.com» / «Lichess».\n" +
                 "• Что-то не так — кнопка «⚠ Ошибка».\n" +
                 "• «♞ …» — список твоих шахмат в базе.\n" +
-                "• «–» сворачивает панель в значок ♞, тап по нему — развернуть.",
+                "• «–» сворачивает панель в значок ♞, тап по нему — развернуть.\n" +
+                "• Если приложение запретило скриншоты (на снимке чёрный экран) — бот там ничего не увидит: это защита Android.",
             14f, 0xFFCBD3DE.toInt(), false
         ).apply { setPadding(0, dp(4), 0, 0) })
         layout.addView(c3)
@@ -161,7 +162,15 @@ class MainActivity : AppCompatActivity() {
         val sf = File(applicationInfo.nativeLibraryDir, "libstockfish.so").exists()
         setRow(tvSf, "Движок Stockfish", sf, "найден", "НЕ найден — пересобери APK")
         setRow(tvAcc, "Спец. возможности", accEnabled(), "включены", "выключены → шаг 1")
-        setRow(tvCap, "Запись экрана", CaptureService.instance != null, "идёт", "не запущена → шаг 2")
+        val proj = CaptureService.instance != null
+        val shotViaAcc = Build.VERSION.SDK_INT >= 30 && accEnabled()
+        val src = BotService.lastSource
+        val how = when {
+            src.isNotEmpty() -> src
+            shotViaAcc -> "снимок через спец. возможности"
+            else -> "запись экрана идёт"
+        }
+        setRow(tvCap, "Видит экран", shotViaAcc || proj, how, "нет → шаг 1 (спец. возможности) или шаг 2 (запись экрана)")
     }
 
     private fun card(): LinearLayout = LinearLayout(this).apply {

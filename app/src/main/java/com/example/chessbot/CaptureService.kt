@@ -21,6 +21,10 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
 
+/**
+ * Запасной источник картинки экрана — запись экрана (MediaProjection).
+ * Основной способ (Android 11+) — снимок через «Спец. возможности», см. BotService.
+ */
 class CaptureService : Service() {
 
     companion object {
@@ -36,8 +40,50 @@ class CaptureService : Service() {
     private var thread: HandlerThread? = null
     private val lock = Any()
     private var lastFrame: Bitmap? = null
+    private var capW = 0
+    private var capH = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /** [ширина, высота, dpi] экрана сейчас. */
+    private fun realSize(): IntArray {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(metrics)
+        return intArrayOf(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+    }
+
+    private fun makeReader(width: Int, height: Int, looper: Looper): ImageReader {
+        val r = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        r.setOnImageAvailableListener({ rd ->
+            val img = try {
+                rd.acquireLatestImage()
+            } catch (e: Exception) {
+                null
+            } ?: return@setOnImageAvailableListener
+            try {
+                val plane = img.planes[0]
+                val padW = plane.rowStride / plane.pixelStride
+                val full = Bitmap.createBitmap(padW, height, Bitmap.Config.ARGB_8888)
+                full.copyPixelsFromBuffer(plane.buffer)
+                val bmp = if (padW != width) {
+                    val cropped = Bitmap.createBitmap(full, 0, 0, width, height)
+                    full.recycle()
+                    cropped
+                } else full
+                synchronized(lock) {
+                    lastFrame?.recycle()
+                    lastFrame = bmp
+                }
+            } catch (e: Exception) {
+                // пропускаем битый кадр
+            } finally {
+                img.close()
+            }
+        }, Handler(looper))
+        return r
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground()
@@ -77,47 +123,20 @@ class CaptureService : Service() {
             }
         }, Handler(Looper.getMainLooper()))
 
-        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
-        val width = metrics.widthPixels
-        val height = metrics.heightPixels
+        val size = realSize()
+        val width = size[0]
+        val height = size[1]
+        capW = width
+        capH = height
 
         val ht = HandlerThread("capture").also { it.start() }
         thread = ht
 
-        val r = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val r = makeReader(width, height, ht.looper)
         reader = r
-        r.setOnImageAvailableListener({ rd ->
-            val img = try {
-                rd.acquireLatestImage()
-            } catch (e: Exception) {
-                null
-            } ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val padW = plane.rowStride / plane.pixelStride
-                val full = Bitmap.createBitmap(padW, height, Bitmap.Config.ARGB_8888)
-                full.copyPixelsFromBuffer(plane.buffer)
-                val bmp = if (padW != width) {
-                    val cropped = Bitmap.createBitmap(full, 0, 0, width, height)
-                    full.recycle()
-                    cropped
-                } else full
-                synchronized(lock) {
-                    lastFrame?.recycle()
-                    lastFrame = bmp
-                }
-            } catch (e: Exception) {
-                // пропускаем битый кадр
-            } finally {
-                img.close()
-            }
-        }, Handler(ht.looper))
 
         display = mp.createVirtualDisplay(
-            "chessbot", width, height, metrics.densityDpi,
+            "chessbot", width, height, size[2],
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             r.surface, null, null
         )
@@ -126,6 +145,33 @@ class CaptureService : Service() {
     }
 
     class Frame(val px: IntArray, val w: Int, val h: Int)
+
+    /**
+     * Экран повернули или он сменил размер — подгоняем размер захвата,
+     * иначе картинка масштабируется и доска «уезжает» от координат на экране.
+     */
+    fun checkSize() {
+        val m = realSize()
+        if (m[0] == capW && m[1] == capH) return
+        val d = display ?: return
+        val ht = thread ?: return
+        try {
+            val nr = makeReader(m[0], m[1], ht.looper)
+            d.resize(m[0], m[1], m[2])
+            d.surface = nr.surface
+            val oldReader = reader
+            reader = nr
+            oldReader?.close()
+            capW = m[0]
+            capH = m[1]
+            synchronized(lock) {
+                lastFrame?.recycle()
+                lastFrame = null
+            }
+        } catch (e: Exception) {
+            // не вышло — оставляем как есть
+        }
+    }
 
     /** Весь последний кадр экрана целиком (для автопоиска доски). */
     fun frame(): Frame? = synchronized(lock) {

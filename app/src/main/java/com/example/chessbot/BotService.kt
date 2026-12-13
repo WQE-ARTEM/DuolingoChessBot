@@ -2,11 +2,14 @@ package com.example.chessbot
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -19,6 +22,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -29,6 +33,10 @@ class BotService : AccessibilityService() {
         const val ID_NONE = 0     // доску не нашла
         const val ID_OK = 1       // шахматы определены (из базы или выучены)
         const val ID_UNKNOWN = 2  // доска есть, но таких шахмат в базе нет
+
+        /** Откуда бот последний раз успешно взял картинку экрана (пусто — ещё не брал). */
+        @Volatile
+        var lastSource: String = ""
     }
 
     private lateinit var wm: WindowManager
@@ -94,6 +102,7 @@ class BotService : AccessibilityService() {
         auto = false
         engine?.stop()
         closeDialog()
+        try { shotExec.shutdown() } catch (e: Exception) {}
         try { panel?.let { wm.removeView(it) } } catch (e: Exception) {}
         panel = null
         super.onDestroy()
@@ -267,6 +276,15 @@ class BotService : AccessibilityService() {
             autoBtn?.background = Ui.round(
                 this, if (auto) 0xFFD64545.toInt() else 0xFF2E9E5B.toInt(), 12
             )
+            // Пока бот играет — экран не должен гаснуть (на выключенном экране бот слепой)
+            panelLp?.let { lp ->
+                lp.flags = if (auto) {
+                    lp.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                } else {
+                    lp.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+                }
+                try { panel?.let { wm.updateViewLayout(it, lp) } } catch (e: Exception) {}
+            }
         }
     }
 
@@ -687,12 +705,10 @@ class BotService : AccessibilityService() {
     }
 
     private fun grabBoard(): Pair<IntArray, Int> {
-        val cap = CaptureService.instance
-            ?: throw Exception("Нет захвата экрана — открой ChessBot и нажми «Разрешить запись экрана»")
         val bs = prefs.getInt("bs", 0)
         if (bs <= 0) throw Exception("Доска не найдена — нажми «Авто» или ⋯ → «Доска вручную»")
-        val px = cap.grab(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
-            ?: throw Exception("Кадр не получен — подвигай экран и попробуй еще раз")
+        val px = grabRegion(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
+            ?: throw Exception(noPictureMsg())
         return px to bs
     }
 
@@ -703,14 +719,241 @@ class BotService : AccessibilityService() {
     }
 
     // ------------------------------------------------------------------
+    //      Откуда бот берёт картинку экрана: два независимых способа
+    //  1) снимок через «Спец. возможности» (Android 11+) — по требованию, без записи экрана;
+    //  2) запись экрана (MediaProjection) — запасной.
+    //  Если оба дают чёрный кадр — приложение запретило снимки (защита Android).
+    // ------------------------------------------------------------------
+
+    private val shotExec = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var lastShotAt = 0L
+
+    @Volatile
+    private var shotFailUntil = 0L   // после сбоя снимка через спец. возможности пару секунд его не пробуем
+
+    @Volatile
+    private var shotErr = 0
+
+    private val blockedMsg =
+        "Экран защищён: приложение запрещает снимки экрана (виден чёрный кадр), доску не вижу. " +
+            "Это запрет Android — обойти нельзя"
+
+    /** Система пускает снимки через «Спец. возможности» не чаще раза в ~треть секунды — ждём свою очередь. */
+    private fun waitShotSlot() {
+        val wait = 360L - (System.currentTimeMillis() - lastShotAt)
+        if (wait > 0) Thread.sleep(wait)
+    }
+
+    /** Снимок всего экрана через «Спец. возможности». null — не вышло. */
+    private fun a11yShot(): Bitmap? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        waitShotSlot()
+        lastShotAt = System.currentTimeMillis()
+
+        val latch = CountDownLatch(1)
+        val out = arrayOfNulls<Bitmap>(1)
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                shotExec,
+                object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                        try {
+                            val hb = result.hardwareBuffer
+                            val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                            out[0] = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            hw?.recycle()
+                            hb.close()
+                        } catch (e: Exception) {
+                            shotErr = -1
+                        }
+                        latch.countDown()
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        shotErr = errorCode
+                        latch.countDown()
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            shotErr = -2
+            shotFailUntil = System.currentTimeMillis() + 15000
+            return null
+        }
+        if (!latch.await(2, TimeUnit.SECONDS)) shotErr = -3
+        val b = out[0]
+        if (b == null) {
+            if (shotErr != 3) shotFailUntil = System.currentTimeMillis() + 15000
+        } else {
+            shotErr = 0
+        }
+        return b
+    }
+
+    /** Почти весь кадр чёрный? (Так выглядит окно, где приложение запретило снимки экрана.) */
+    private fun mostlyBlack(px: IntArray, share: Float): Boolean {
+        if (px.isEmpty()) return true
+        val step = maxOf(1, px.size / 600)
+        var dark = 0
+        var total = 0
+        var i = 0
+        while (i < px.size) {
+            val c = px[i]
+            if (((c shr 16) and 255) <= 8 && ((c shr 8) and 255) <= 8 && (c and 255) <= 8) dark++
+            total++
+            i += step
+        }
+        return dark.toFloat() / total >= share
+    }
+
+    private fun a11yAllowed(): Boolean =
+        Build.VERSION.SDK_INT >= 30 && System.currentTimeMillis() >= shotFailUntil
+
+    /** Кусок экрана (x, y, w, h) пикселями. null — картинки нет ни из одного способа. */
+    private fun grabRegion(x: Int, y: Int, w: Int, h: Int): IntArray? {
+        var blocked = false
+
+        if (a11yAllowed()) {
+            val b = a11yShot()
+            if (b != null) {
+                var arr: IntArray? = null
+                if (x >= 0 && y >= 0 && x + w <= b.width && y + h <= b.height) {
+                    arr = IntArray(w * h)
+                    b.getPixels(arr, 0, w, x, y, w, h)
+                }
+                b.recycle()
+                if (arr != null) {
+                    if (!mostlyBlack(arr, 0.98f)) {
+                        lastSource = "снимок через спец. возможности"
+                        return arr
+                    }
+                    blocked = true
+                }
+            }
+        }
+
+        val cap = CaptureService.instance
+        if (cap != null) {
+            cap.checkSize()
+            val arr = cap.grab(x, y, w, h)
+            if (arr != null) {
+                if (!mostlyBlack(arr, 0.98f)) {
+                    lastSource = "запись экрана"
+                    return arr
+                }
+                blocked = true
+            }
+        }
+
+        if (blocked) throw Exception(blockedMsg)
+        return null
+    }
+
+    /** Весь экран пикселями (для поиска доски). */
+    private fun captureFull(): CaptureService.Frame {
+        var blocked = false
+
+        if (a11yAllowed()) {
+            val b = a11yShot()
+            if (b != null) {
+                val w = b.width
+                val h = b.height
+                val arr = IntArray(w * h)
+                b.getPixels(arr, 0, w, 0, 0, w, h)
+                b.recycle()
+                if (!mostlyBlack(arr, 0.8f)) {
+                    lastSource = "снимок через спец. возможности"
+                    return CaptureService.Frame(arr, w, h)
+                }
+                blocked = true
+            }
+        }
+
+        val cap = CaptureService.instance
+        if (cap != null) {
+            cap.checkSize()
+            val fr = cap.frame()
+            if (fr != null) {
+                if (!mostlyBlack(fr.px, 0.8f)) {
+                    lastSource = "запись экрана"
+                    return fr
+                }
+                blocked = true
+            }
+        }
+
+        if (blocked) throw Exception(blockedMsg)
+        throw Exception(noPictureMsg())
+    }
+
+    private fun noPictureMsg(): String {
+        if (Build.VERSION.SDK_INT >= 30 && shotErr == 2) {
+            return "Нет доступа к снимкам экрана — выключи и снова включи ChessBot в «Спец. возможностях»"
+        }
+        return if (CaptureService.instance == null) {
+            "Не вижу экран — выключи и снова включи ChessBot в «Спец. возможностях» " +
+                "или открой приложение ChessBot и нажми «Разрешить запись экрана»"
+        } else {
+            "Кадр не получен — подвигай экран и попробуй ещё раз"
+        }
+    }
+
+    /** Если плавающая панель закрыла доску — сдвигаем её (под ней бот не видит клетки). */
+    private fun avoidBoard(bx: Int, by: Int, bs: Int) {
+        main.post {
+            val p = panel
+            val lp = panelLp
+            if (p != null && lp != null && p.width > 0 && p.height > 0) {
+                val loc = IntArray(2)
+                p.getLocationOnScreen(loc)
+                val l = loc[0]
+                val t = loc[1]
+                val overlaps = l < bx + bs && l + p.width > bx && t < by + bs && t + p.height > by
+                if (overlaps) {
+                    val screenH = resources.displayMetrics.heightPixels
+                    val gap = dp(6)
+                    val newTop = when {
+                        by - p.height - gap >= dp(30) -> by - p.height - gap
+                        by + bs + gap + p.height <= screenH -> by + bs + gap
+                        else -> -1
+                    }
+                    if (newTop >= 0) {
+                        lp.y = lp.y + (newTop - t)
+                        try { wm.updateViewLayout(p, lp) } catch (e: Exception) {}
+                    } else if (!collapsed) {
+                        setCollapsed(true)
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     //                 Поиск шахмат на экране и база
     // ------------------------------------------------------------------
 
-    private fun frameOrThrow(): CaptureService.Frame {
-        val cap = CaptureService.instance
-            ?: throw Exception("Нет захвата экрана — открой ChessBot и нажми «Разрешить запись экрана»")
-        return cap.frame()
-            ?: throw Exception("Кадр не получен — подвигай экран и попробуй ещё раз")
+    /**
+     * Весь экран одним кадром. hide=true — на момент снимка прячем плавающую панель,
+     * чтобы она не закрыла доску при поиске.
+     */
+    private fun frameOrThrow(hide: Boolean = false): CaptureService.Frame {
+        if (hide) {
+            if (a11yAllowed()) waitShotSlot()   // ждём очередь ДО того, как спрячем панель
+            setPanelAlpha(0f)
+            Thread.sleep(180)
+        }
+        try {
+            return captureFull()
+        } finally {
+            if (hide) setPanelAlpha(1f)
+        }
+    }
+
+    private fun setPanelAlpha(a: Float) {
+        main.post { panel?.alpha = a }
     }
 
     private fun crop(fr: CaptureService.Frame, x: Int, y: Int, s: Int): IntArray {
@@ -724,6 +967,7 @@ class BotService : AccessibilityService() {
         if (white != null) e.putBoolean("white", white)
         e.apply()
         main.post { colorBtn?.text = colorLabel() }
+        avoidBoard(x, y, s)
     }
 
     private fun setActive(p: ChessProfile?) {
@@ -739,7 +983,7 @@ class BotService : AccessibilityService() {
      * ID_NONE — доски не видно.
      */
     private fun identify(): Int {
-        val fr = frameOrThrow()
+        val fr = frameOrThrow(true)
         setStatus("Ищу доску и шахматы…")
         val list = store.all()
         val forced = forcedId?.let { id -> list.firstOrNull { it.id == id } }
@@ -831,7 +1075,7 @@ class BotService : AccessibilityService() {
      * wait=true (Авто включено): если позиции пока нет — просто ждём, вернёт false.
      */
     private fun learnNow(wait: Boolean): Boolean {
-        val fr = frameOrThrow()
+        val fr = frameOrThrow(true)
         val st = Calibrate.find(fr.px, fr.w, fr.h, false)
         if (st == null) {
             if (wait) {
