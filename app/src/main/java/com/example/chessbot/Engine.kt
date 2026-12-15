@@ -7,10 +7,18 @@ import java.io.IOException
 class Engine(private val path: String) {
 
     /** Режим нагрузки: чем «сильнее», тем больше греется устройство. */
-    enum class Mode(val label: String, val threads: Int, val hashMb: Int, val maxMs: Int, val minMs: Int) {
-        COOL("Холодный", 2, 64, 1500, 250),
-        NORMAL("Обычный", 3, 128, 2500, 350),
-        MAX("Максимум", 4, 256, 4000, 500)
+    enum class Mode(
+        val label: String,
+        val threads: Int,
+        val hashMb: Int,
+        val maxMs: Int,
+        val minMs: Int,
+        val stableNeed: Int   // сколько итераций подряд ход должен не меняться, чтобы остановиться раньше
+    ) {
+        COOL("Холодный", 2, 64, 1500, 250, 6),
+        NORMAL("Обычный", 3, 128, 2500, 350, 6),
+        MAX("Максимум", 4, 256, 4000, 500, 7),
+        MONSTER("Монстр", 6, 512, 8000, 900, 9)
     }
 
     @Volatile
@@ -148,7 +156,7 @@ class Engine(private val path: String) {
 
                 val elapsed = System.currentTimeMillis() - t0
                 val decisive = cp >= 700
-                val need = if (decisive) 3 else 6
+                val need = if (decisive) 3 else m.stableNeed
                 if (elapsed >= minMs && depth >= 12 && stable >= need) {
                     send("stop")
                     stopped = true

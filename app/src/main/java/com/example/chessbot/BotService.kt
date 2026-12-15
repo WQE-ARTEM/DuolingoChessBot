@@ -306,7 +306,8 @@ class BotService : AccessibilityService() {
     private fun modeHint(m: Engine.Mode): String = when (m) {
         Engine.Mode.COOL -> "почти не греется, играет чуть слабее"
         Engine.Mode.NORMAL -> "золотая середина"
-        Engine.Mode.MAX -> "самый сильный, но греется"
+        Engine.Mode.MAX -> "сильный, но греется"
+        Engine.Mode.MONSTER -> "максимальная сила: 6 потоков, до 8 с на ход — сильно греется"
     }
 
     private fun cycleMode() {
@@ -314,7 +315,8 @@ class BotService : AccessibilityService() {
         val next = when (cur) {
             Engine.Mode.COOL -> Engine.Mode.NORMAL
             Engine.Mode.NORMAL -> Engine.Mode.MAX
-            Engine.Mode.MAX -> Engine.Mode.COOL
+            Engine.Mode.MAX -> Engine.Mode.MONSTER
+            Engine.Mode.MONSTER -> Engine.Mode.COOL
         }
         engine?.mode = next
         prefs.edit().putString("mode", next.name).apply()
