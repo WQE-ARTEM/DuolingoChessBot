@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -40,6 +41,10 @@ class CaptureService : Service() {
     private var thread: HandlerThread? = null
     private val lock = Any()
     private var lastFrame: Bitmap? = null
+    private var held: Image? = null   // последний пришедший кадр, ещё не переведённый в Bitmap
+
+    @Volatile
+    private var paused = false
     private var capW = 0
     private var capH = 0
 
@@ -62,24 +67,11 @@ class CaptureService : Service() {
             } catch (e: Exception) {
                 null
             } ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val padW = plane.rowStride / plane.pixelStride
-                val full = Bitmap.createBitmap(padW, height, Bitmap.Config.ARGB_8888)
-                full.copyPixelsFromBuffer(plane.buffer)
-                val bmp = if (padW != width) {
-                    val cropped = Bitmap.createBitmap(full, 0, 0, width, height)
-                    full.recycle()
-                    cropped
-                } else full
-                synchronized(lock) {
-                    lastFrame?.recycle()
-                    lastFrame = bmp
-                }
-            } catch (e: Exception) {
-                // пропускаем битый кадр
-            } finally {
-                img.close()
+            // Копировать 16 МБ на каждый кадр (а их 60–144 в секунду) — это и есть нагрев.
+            // Поэтому просто запоминаем последний кадр, а в Bitmap переводим, когда бот его попросит.
+            synchronized(lock) {
+                held?.close()
+                held = img
             }
         }, Handler(looper))
         return r
@@ -146,6 +138,54 @@ class CaptureService : Service() {
 
     class Frame(val px: IntArray, val w: Int, val h: Int)
 
+    /** Переводит последний пришедший кадр в Bitmap. Вызывать под lock. */
+    private fun refreshLocked() {
+        val img = held ?: return
+        held = null
+        try {
+            val plane = img.planes[0]
+            val padW = plane.rowStride / plane.pixelStride
+            val w = img.width
+            val h = img.height
+            val full = Bitmap.createBitmap(padW, h, Bitmap.Config.ARGB_8888)
+            full.copyPixelsFromBuffer(plane.buffer)
+            val bmp = if (padW != w) {
+                val cropped = Bitmap.createBitmap(full, 0, 0, w, h)
+                full.recycle()
+                cropped
+            } else full
+            lastFrame?.recycle()
+            lastFrame = bmp
+        } catch (e: Exception) {
+            // битый кадр пропускаем
+        } finally {
+            img.close()
+        }
+    }
+
+    /**
+     * Пауза записи: пока бот берёт картинку через «Спец. возможности», зеркалировать экран
+     * в фоне не нужно — это лишняя нагрузка на видеочип. Если запасной способ понадобится,
+     * BotService снимет паузу.
+     */
+    fun setPaused(p: Boolean) {
+        if (paused == p) return
+        val d = display ?: return
+        val r = reader ?: return
+        try {
+            d.surface = if (p) null else r.surface
+            paused = p
+            synchronized(lock) {
+                held?.close()
+                held = null
+                lastFrame?.recycle()
+                lastFrame = null
+            }
+        } catch (e: Exception) {
+            // не вышло — остаёмся как есть
+        }
+    }
+
     /**
      * Экран повернули или он сменил размер — подгоняем размер захвата,
      * иначе картинка масштабируется и доска «уезжает» от координат на экране.
@@ -158,13 +198,15 @@ class CaptureService : Service() {
         try {
             val nr = makeReader(m[0], m[1], ht.looper)
             d.resize(m[0], m[1], m[2])
-            d.surface = nr.surface
+            if (!paused) d.surface = nr.surface
             val oldReader = reader
             reader = nr
             oldReader?.close()
             capW = m[0]
             capH = m[1]
             synchronized(lock) {
+                held?.close()
+                held = null
                 lastFrame?.recycle()
                 lastFrame = null
             }
@@ -175,6 +217,7 @@ class CaptureService : Service() {
 
     /** Весь последний кадр экрана целиком (для автопоиска доски). */
     fun frame(): Frame? = synchronized(lock) {
+        refreshLocked()
         val f = lastFrame ?: return null
         val arr = IntArray(f.width * f.height)
         f.getPixels(arr, 0, f.width, 0, 0, f.width, f.height)
@@ -182,6 +225,7 @@ class CaptureService : Service() {
     }
 
     fun grab(x: Int, y: Int, w: Int, h: Int): IntArray? = synchronized(lock) {
+        refreshLocked()
         val f = lastFrame ?: return null
         if (x < 0 || y < 0 || x + w > f.width || y + h > f.height) return null
         val arr = IntArray(w * h)
@@ -207,6 +251,10 @@ class CaptureService : Service() {
     }
 
     private fun stopCapture() {
+        synchronized(lock) {
+            held?.close()
+            held = null
+        }
         display?.release()
         display = null
         reader?.close()
@@ -222,6 +270,8 @@ class CaptureService : Service() {
         p?.stop()
         instance = null
         synchronized(lock) {
+            held?.close()
+            held = null
             lastFrame?.recycle()
             lastFrame = null
         }

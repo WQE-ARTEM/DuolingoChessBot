@@ -9,6 +9,7 @@ import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -87,6 +88,7 @@ class BotService : AccessibilityService() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val f = File(applicationInfo.nativeLibraryDir, "libstockfish.so")
         engine = if (f.exists()) Engine(f.absolutePath) else null
+        engine?.mode = loadMode()
 
         showPanel()
 
@@ -288,9 +290,55 @@ class BotService : AccessibilityService() {
         }
     }
 
+    // ------------------------------------------------------------------
+    //          Нагрузка на устройство: режимы и защита от перегрева
+    // ------------------------------------------------------------------
+
+    private fun loadMode(): Engine.Mode {
+        val n = prefs.getString("mode", "NORMAL") ?: "NORMAL"
+        return try {
+            Engine.Mode.valueOf(n)
+        } catch (e: Exception) {
+            Engine.Mode.NORMAL
+        }
+    }
+
+    private fun modeHint(m: Engine.Mode): String = when (m) {
+        Engine.Mode.COOL -> "почти не греется, играет чуть слабее"
+        Engine.Mode.NORMAL -> "золотая середина"
+        Engine.Mode.MAX -> "самый сильный, но греется"
+    }
+
+    private fun cycleMode() {
+        val cur = engine?.mode ?: loadMode()
+        val next = when (cur) {
+            Engine.Mode.COOL -> Engine.Mode.NORMAL
+            Engine.Mode.NORMAL -> Engine.Mode.MAX
+            Engine.Mode.MAX -> Engine.Mode.COOL
+        }
+        engine?.mode = next
+        prefs.edit().putString("mode", next.name).apply()
+        setStatus("Режим: ${next.label} — ${modeHint(next)}")
+    }
+
+    /** Тепловое состояние устройства: 0 — норма, 1 — тепло, 2 — горячо, 3 — очень горячо, 4+ — критично. */
+    private fun thermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < 29) return 0
+        return try {
+            (getSystemService(POWER_SERVICE) as PowerManager).currentThermalStatus
+        } catch (e: Exception) {
+            0
+        }
+    }
+
     /** Кнопка «⋯»: редко нужное. */
     private fun showMoreDialog() {
         openDialog("Ещё", "Обычно хватает «Авто». Здесь — ручные действия.", false) { card ->
+            card.addView(fullBtn("Режим бота: ${(engine?.mode ?: loadMode()).label} — нажми, чтобы сменить") {
+                cycleMode()
+                closeDialog()
+                showMoreDialog()
+            })
             card.addView(fullBtn("Сделать один ход") {
                 closeDialog()
                 runOnce { oneMove() }
@@ -828,6 +876,7 @@ class BotService : AccessibilityService() {
                 if (arr != null) {
                     if (!mostlyBlack(arr, 0.98f)) {
                         lastSource = "снимок через спец. возможности"
+                        CaptureService.instance?.setPaused(true)   // запись экрана пока не нужна — не греем
                         return arr
                     }
                     blocked = true
@@ -837,6 +886,7 @@ class BotService : AccessibilityService() {
 
         val cap = CaptureService.instance
         if (cap != null) {
+            cap.setPaused(false)
             cap.checkSize()
             val arr = cap.grab(x, y, w, h)
             if (arr != null) {
@@ -866,6 +916,7 @@ class BotService : AccessibilityService() {
                 b.recycle()
                 if (!mostlyBlack(arr, 0.8f)) {
                     lastSource = "снимок через спец. возможности"
+                    CaptureService.instance?.setPaused(true)
                     return CaptureService.Frame(arr, w, h)
                 }
                 blocked = true
@@ -874,6 +925,7 @@ class BotService : AccessibilityService() {
 
         val cap = CaptureService.instance
         if (cap != null) {
+            cap.setPaused(false)
             cap.checkSize()
             val fr = cap.frame()
             if (fr != null) {
@@ -1142,9 +1194,14 @@ class BotService : AccessibilityService() {
         Chess.validate(b)?.let { throw Exception("Позиция распознана неверно: $it") }
         updateCastle(b)
         val fen = Chess.fen(b, myWhite, castleStr(b))
-        setStatus("Думаю…")
+        val th = thermalStatus()
+        if (th >= 3) {
+            setStatus("Устройство перегрето — пауза, чтобы остыть…")
+            Thread.sleep(if (th >= 4) 3000L else 1500L)
+        }
+        setStatus(if (th >= 2) "Думаю… (устройство горячее — экономлю)" else "Думаю…")
         val eng = engine ?: throw Exception("Stockfish не найден")
-        val mv = eng.best(fen, THINK_MS) ?: throw Exception("Ходов нет — мат или пат")
+        val mv = eng.best(fen, th) ?: throw Exception("Ходов нет — мат или пат")
         tapMove(mv)
         setStatus("Сыграл: $mv")
         return Chess.apply(b, mv)
@@ -1201,6 +1258,8 @@ class BotService : AccessibilityService() {
         var ready = false      // шахматы определены, доска найдена
         var offered = false
         var everReady = false
+        var idleTries = 0                         // сколько раз подряд не нашла доску
+        var lastChangeAt = System.currentTimeMillis()   // когда на доске последний раз что-то менялось
 
         fun resetState() {
             prevKey = ""
@@ -1243,13 +1302,17 @@ class BotService : AccessibilityService() {
                         offered = false
                         startSeen = true
                         startMis = 0
+                        idleTries = 0
+                        lastChangeAt = System.currentTimeMillis()
                         resetState()
                     } else {
                         if (res == ID_UNKNOWN && !offered) {
                             offered = true
                             offerNewChess()
                         }
-                        Thread.sleep(1200)
+                        // доски нет — ищем всё реже (поиск по всему экрану — самое тяжёлое место)
+                        idleTries++
+                        Thread.sleep(minOf(1200L + idleTries * 400L, 3500L))
                         continue
                     }
                 }
@@ -1303,6 +1366,7 @@ class BotService : AccessibilityService() {
                 if (k == prevKey) stable++ else {
                     prevKey = k
                     stable = 0
+                    lastChangeAt = System.currentTimeMillis()
                 }
 
                 if (stable >= 2) {
@@ -1323,6 +1387,7 @@ class BotService : AccessibilityService() {
                                 expected = Chess.key(after)
                                 movedFrom = k
                                 movedAt = System.currentTimeMillis()
+                                lastChangeAt = movedAt
                                 Thread.sleep(800)
                             }
                         }
@@ -1332,7 +1397,8 @@ class BotService : AccessibilityService() {
                 setStatus("Ошибка: ${e.message}")
                 Thread.sleep(1000)
             }
-            Thread.sleep(300)
+            // Ничего не меняется дольше 8 секунд — смотрим на экран реже (меньше нагрев)
+            Thread.sleep(if (System.currentTimeMillis() - lastChangeAt > 8000) 700L else 300L)
         }
     }
 }
