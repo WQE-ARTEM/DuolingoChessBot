@@ -1192,8 +1192,48 @@ class BotService : AccessibilityService() {
         return sb.toString()
     }
 
+    /**
+     * Мини-игра без королей («получи максимальное материальное преимущество» и т.п.).
+     * Stockfish без королей не работает — считаем по материалу (Material.kt).
+     */
+    private fun materialMove(b: Array<CharArray>): Array<CharArray> {
+        // «Наши» фигуры — те, что ближе к нижнему краю экрана (игрок всегда играет снизу)
+        var wSum = 0
+        var wN = 0
+        var bSum = 0
+        var bN = 0
+        for (r in 0 until 8) for (f in 0 until 8) {
+            val p = b[r][f]
+            if (p == ' ' || p == '?') continue
+            val screenRow = if (myWhite) 7 - r else r
+            if (p.isUpperCase()) {
+                wSum += screenRow
+                wN++
+            } else {
+                bSum += screenRow
+                bN++
+            }
+        }
+        val weWhite = when {
+            wN == 0 -> false
+            bN == 0 -> true
+            wSum * bN == bSum * wN -> myWhite
+            else -> wSum * bN > bSum * wN
+        }
+        // Наши пешки идут вверх по экрану: в номерах горизонталей это +1, если белые снизу, иначе -1
+        val upDir = if (myWhite) 1 else -1
+        val dirW = if (weWhite) upDir else -upDir
+
+        setStatus("Мини-игра без королей: считаю по материалу…")
+        val mv = Material.best(b, weWhite, dirW, 700L) ?: throw Exception("Ходов нет")
+        tapMove(mv)
+        setStatus("Сыграл: $mv (по материалу)")
+        return Chess.apply(b, mv)
+    }
+
     private fun doMove(b: Array<CharArray>): Array<CharArray> {
         Chess.validate(b)?.let { throw Exception("Позиция распознана неверно: $it") }
+        if (Chess.noKings(b)) return materialMove(b)
         updateCastle(b)
         val fen = Chess.fen(b, myWhite, castleStr(b))
         val th = thermalStatus()
@@ -1393,6 +1433,16 @@ class BotService : AccessibilityService() {
                                 Thread.sleep(800)
                             }
                         }
+                    } else if (k == expected && Chess.noKings(b) &&
+                        System.currentTimeMillis() - movedAt > 2500
+                    ) {
+                        // Мини-игра без королей: соперник может и не ходить — тогда ходим сами ещё раз
+                        val after = doMove(b)
+                        expected = Chess.key(after)
+                        movedFrom = k
+                        movedAt = System.currentTimeMillis()
+                        lastChangeAt = movedAt
+                        Thread.sleep(800)
                     }
                 }
             } catch (e: Exception) {

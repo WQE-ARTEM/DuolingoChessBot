@@ -43,6 +43,7 @@ object Chess {
         var bk = 0
         var w = 0
         var bl = 0
+        var pawnEdge = false
         for (r in 0 until 8) for (f in 0 until 8) {
             val p = b[r][f]
             if (p == ' ') continue
@@ -50,11 +51,25 @@ object Chess {
             if (p == 'K') wk++
             if (p == 'k') bk++
             if (p.isUpperCase()) w++ else bl++
-            if ((p == 'P' || p == 'p') && (r == 0 || r == 7)) return "пешка на крайней горизонтали"
+            if ((p == 'P' || p == 'p') && (r == 0 || r == 7)) pawnEdge = true
         }
-        if (wk != 1 || bk != 1) return "королей: белых $wk, чёрных $bk"
+        // Мини-игры Duolingo без королей: допускаем, только если королей нет вообще и фигур мало.
+        val noKings = wk == 0 && bk == 0 && w + bl <= 12
+        if (pawnEdge && !noKings) return "пешка на крайней горизонтали"
+        if (!noKings && (wk != 1 || bk != 1)) return "королей: белых $wk, чёрных $bk"
         if (w > 16 || bl > 16) return "слишком много фигур"
         return null
+    }
+
+    /** Позиция без королей (мини-игра): Stockfish тут не работает, играем по материалу. */
+    fun noKings(b: Array<CharArray>): Boolean {
+        var n = 0
+        for (r in 0 until 8) for (f in 0 until 8) {
+            val p = b[r][f]
+            if (p == 'K' || p == 'k') return false
+            if (p != ' ') n++
+        }
+        return n > 0
     }
 
     fun apply(b: Array<CharArray>, uci: String): Array<CharArray> {
