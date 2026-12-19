@@ -89,6 +89,7 @@ class BotService : AccessibilityService() {
         val f = File(applicationInfo.nativeLibraryDir, "libstockfish.so")
         engine = if (f.exists()) Engine(f.absolutePath) else null
         engine?.mode = loadMode()
+        engine?.style = loadStyle()
 
         showPanel()
 
@@ -323,6 +324,55 @@ class BotService : AccessibilityService() {
         setStatus("Режим: ${next.label} — ${modeHint(next)}")
     }
 
+    private fun loadStyle(): Engine.Style {
+        val n = prefs.getString("style", "HUMAN") ?: "HUMAN"
+        return try {
+            Engine.Style.valueOf(n)
+        } catch (e: Exception) {
+            Engine.Style.HUMAN
+        }
+    }
+
+    private fun styleHint(st: Engine.Style): String = when (st) {
+        Engine.Style.PERFECT -> "идеальные ходы без пауз"
+        Engine.Style.HUMAN -> "около 2300 Эло, иногда неточный ход, живые паузы"
+        Engine.Style.AMATEUR -> "около 1800 Эло, чаще ошибается, паузы подольше"
+        Engine.Style.BEGINNER -> "около 1400 Эло, много неточностей, думает долго"
+    }
+
+    private fun cycleStyle() {
+        val cur = engine?.style ?: loadStyle()
+        val next = when (cur) {
+            Engine.Style.PERFECT -> Engine.Style.HUMAN
+            Engine.Style.HUMAN -> Engine.Style.AMATEUR
+            Engine.Style.AMATEUR -> Engine.Style.BEGINNER
+            Engine.Style.BEGINNER -> Engine.Style.PERFECT
+        }
+        engine?.style = next
+        prefs.edit().putString("style", next.name).apply()
+        setStatus("Стиль: ${next.label} — ${styleHint(next)}")
+    }
+
+    private val rnd = java.util.Random()
+
+    /** Живая пауза перед ходом: обычно 1–3 секунды, иногда «задумался» подольше. Только в Авто. */
+    private fun humanPause(st: Engine.Style) {
+        if (!auto || st == Engine.Style.PERFECT) return
+        val base = when (st) {
+            Engine.Style.HUMAN -> 700 + rnd.nextInt(1800)
+            Engine.Style.AMATEUR -> 1000 + rnd.nextInt(2800)
+            Engine.Style.BEGINNER -> 1500 + rnd.nextInt(4000)
+            Engine.Style.PERFECT -> 0
+        }
+        val extra = if (rnd.nextInt(100) < 12) 2000 + rnd.nextInt(4000) else 0
+        var left = base + extra
+        while (left > 0 && auto) {
+            val step = minOf(200, left)
+            Thread.sleep(step.toLong())
+            left -= step
+        }
+    }
+
     /** Тепловое состояние устройства: 0 — норма, 1 — тепло, 2 — горячо, 3 — очень горячо, 4+ — критично. */
     private fun thermalStatus(): Int {
         if (Build.VERSION.SDK_INT < 29) return 0
@@ -336,7 +386,12 @@ class BotService : AccessibilityService() {
     /** Кнопка «⋯»: редко нужное. */
     private fun showMoreDialog() {
         openDialog("Ещё", "Обычно хватает «Авто». Здесь — ручные действия.", false) { card ->
-            card.addView(fullBtn("Режим бота: ${(engine?.mode ?: loadMode()).label} — нажми, чтобы сменить") {
+            card.addView(fullBtn("Стиль игры: ${(engine?.style ?: loadStyle()).label} — нажми, чтобы сменить") {
+                cycleStyle()
+                closeDialog()
+                showMoreDialog()
+            })
+            card.addView(fullBtn("Нагрузка: ${(engine?.mode ?: loadMode()).label} — нажми, чтобы сменить") {
                 cycleMode()
                 closeDialog()
                 showMoreDialog()
@@ -1244,25 +1299,33 @@ class BotService : AccessibilityService() {
         setStatus(if (th >= 2) "Думаю… (устройство горячее — экономлю)" else "Думаю…")
         val eng = engine ?: throw Exception("Stockfish не найден")
         val mv = eng.best(fen, th) ?: throw Exception("Ходов нет — мат или пат")
+        humanPause(eng.style)
         tapMove(mv)
         setStatus("Сыграл: $mv")
         return Chess.apply(b, mv)
     }
 
-    private fun squareCenter(file: Int, rank: Int): Pair<Float, Float> {
+    private fun squareCenter(file: Int, rank: Int, jitter: Boolean = false): Pair<Float, Float> {
         val bx = prefs.getInt("bx", 0)
         val by = prefs.getInt("by", 0)
         val bs = prefs.getInt("bs", 0)
         val r = if (myWhite) 7 - rank else rank
         val c = if (myWhite) file else 7 - file
         val sq = bs / 8f
-        return (bx + (c + 0.5f) * sq) to (by + (r + 0.5f) * sq)
+        var cx = bx + (c + 0.5f) * sq
+        var cy = by + (r + 0.5f) * sq
+        if (jitter) {
+            // палец не попадает ровно в центр: сдвиг до ±20% клетки (внутри клетки)
+            cx += (rnd.nextFloat() - 0.5f) * sq * 0.4f
+            cy += (rnd.nextFloat() - 0.5f) * sq * 0.4f
+        }
+        return cx to cy
     }
 
-    private fun tap(x: Float, y: Float) {
+    private fun tap(x: Float, y: Float, durMs: Long = 60L) {
         val path = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durMs))
             .build()
         val latch = CountDownLatch(1)
         main.post {
@@ -1275,11 +1338,12 @@ class BotService : AccessibilityService() {
     }
 
     private fun tapMove(uci: String) {
-        val from = squareCenter(uci[0] - 'a', uci[1] - '1')
-        val to = squareCenter(uci[2] - 'a', uci[3] - '1')
-        tap(from.first, from.second)
-        Thread.sleep(250)
-        tap(to.first, to.second)
+        val human = auto && (engine?.style ?: loadStyle()) != Engine.Style.PERFECT
+        val from = squareCenter(uci[0] - 'a', uci[1] - '1', human)
+        val to = squareCenter(uci[2] - 'a', uci[3] - '1', human)
+        tap(from.first, from.second, if (human) 50L + rnd.nextInt(70) else 60L)
+        Thread.sleep(if (human) 180L + rnd.nextInt(320) else 250L)
+        tap(to.first, to.second, if (human) 50L + rnd.nextInt(70) else 60L)
         if (uci.length > 4) {
             Thread.sleep(600)
             tap(to.first, to.second)
