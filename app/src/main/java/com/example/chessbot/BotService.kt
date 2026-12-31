@@ -68,6 +68,53 @@ class BotService : AccessibilityService() {
     // ---- база шахмат ----
     private val store by lazy { ProfileStore(this) }
 
+    // ---- подсказки и память позиций ----
+    private val book by lazy { Book(filesDir) }
+    private val used = HashSet<String>()          // позиции этой партии (чтобы не зациклиться)
+    private var arrow: View? = null
+    private val hints: Boolean get() = prefs.getBoolean("hints", false)
+
+    private fun hideArrow() {
+        main.post {
+            arrow?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+            arrow = null
+        }
+    }
+
+    private fun showArrow(uci: String) {
+        val a = squareCenter(uci[0] - 'a', uci[1] - '1')
+        val b = squareCenter(uci[2] - 'a', uci[3] - '1')
+        val sq = prefs.getInt("bs", 0) / 8f
+        hideArrow()
+        main.post {
+            val v = ArrowView(this, a.first, a.second, b.first, b.second, sq)
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            try { wm.addView(v, lp); arrow = v } catch (e: Exception) {}
+        }
+    }
+
+    /** Я сходил сам (возможно, не по стрелке), а соперник ещё нет. */
+    private fun onlyIMoved(old: String, new: String): Boolean {
+        if (old.length != new.length) return false
+        var mine = false
+        var theirs = false
+        for (i in new.indices) {
+            val c = new[i]
+            if (c == old[i] || !c.isLetter()) continue
+            if (c.isUpperCase() == myWhite) mine = true else theirs = true
+        }
+        return mine && !theirs
+    }
+
     @Volatile
     private var profile: ChessProfile? = null      // активные (узнанные) шахматы
 
@@ -393,6 +440,12 @@ class BotService : AccessibilityService() {
             })
             card.addView(fullBtn("Нагрузка: ${(engine?.mode ?: loadMode()).label} — нажми, чтобы сменить") {
                 cycleMode()
+                closeDialog()
+                showMoreDialog()
+            })
+            card.addView(fullBtn("Режим: ${if (hints) "подсказки стрелкой" else "бот ходит сам"} — нажми, чтобы сменить") {
+                prefs.edit().putBoolean("hints", !hints).apply()
+                hideArrow()
                 closeDialog()
                 showMoreDialog()
             })
@@ -812,7 +865,15 @@ class BotService : AccessibilityService() {
     private fun grabBoard(): Pair<IntArray, Int> {
         val bs = prefs.getInt("bs", 0)
         if (bs <= 0) throw Exception("Доска не найдена — нажми «Авто» или ⋯ → «Доска вручную»")
-        val px = grabRegion(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
+        // стрелка не должна попасть на снимок, иначе распознавание ошибётся
+        val a = arrow
+        if (a != null) {
+            main.post { a.visibility = View.INVISIBLE }
+            Thread.sleep(120)
+        }
+        val shot = grabRegion(prefs.getInt("bx", 0), prefs.getInt("by", 0), bs, bs)
+        if (a != null) main.post { a.visibility = View.VISIBLE }
+        val px = shot
             ?: throw Exception(noPictureMsg())
         return px to bs
     }
@@ -1298,10 +1359,19 @@ class BotService : AccessibilityService() {
         }
         setStatus(if (th >= 2) "Думаю… (устройство горячее — экономлю)" else "Думаю…")
         val eng = engine ?: throw Exception("Stockfish не найден")
-        val mv = eng.best(fen, th) ?: throw Exception("Ходов нет — мат или пат")
-        humanPause(eng.style)
-        tapMove(mv)
-        setStatus("Сыграл: $mv")
+        if (Chess.isStart(b)) used.clear()
+        val full = eng.style == Engine.Style.PERFECT
+        val saved = if (full && used.add(fen)) book.get(fen) else null
+        val mv = saved ?: eng.best(fen, th) ?: throw Exception("Ходов нет — мат или пат")
+        if (full) book.put(fen, mv)
+        if (hints) {
+            showArrow(mv)
+            setStatus("Подсказка: $mv")
+        } else {
+            if (saved == null) humanPause(eng.style)
+            tapMove(mv)
+            setStatus(if (saved != null) "Из памяти: $mv" else "Сыграл: $mv")
+        }
         return Chess.apply(b, mv)
     }
 
@@ -1476,6 +1546,10 @@ class BotService : AccessibilityService() {
                 }
 
                 if (stable >= 2) {
+                    if (k != movedFrom) hideArrow()
+                    if (hints && movedFrom.isNotEmpty() && k != handled && onlyIMoved(movedFrom, k)) {
+                        expected = k
+                    }
                     if (k == movedFrom && System.currentTimeMillis() - movedAt > 5000) {
                         handled = ""
                         movedFrom = ""
@@ -1516,5 +1590,6 @@ class BotService : AccessibilityService() {
             // Ничего не меняется дольше 8 секунд — смотрим на экран реже (меньше нагрев)
             Thread.sleep(if (System.currentTimeMillis() - lastChangeAt > 8000) 700L else 300L)
         }
+        hideArrow()
     }
 }
